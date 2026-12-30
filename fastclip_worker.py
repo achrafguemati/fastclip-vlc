@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -61,7 +61,7 @@ STEP_END = 31            # bar marker: horizontal +/- pair for the loop end
 # Mouse-only transport row (second row under the main bar):
 HOTKEY_SEEK_M10 = 40
 HOTKEY_SEEK_M5 = 41
-HOTKEY_LOOP_BACK_3 = 42   # toggles a repeating 3-second loop at the current spot
+HOTKEY_SEEK_M3 = 42
 HOTKEY_SEEK_M1 = 43
 HOTKEY_PLAY_PAUSE = 44
 HOTKEY_SEEK_P1 = 45
@@ -71,11 +71,21 @@ HOTKEY_SEEK_P10 = 48
 HOTKEY_SPEED_SLOWER = 49
 HOTKEY_SPEED_FASTER = 50
 HOTKEY_SPEED_NORMAL = 51
+HOTKEY_LOOP_M10 = 52       # loop buttons stacked under the negative seek buttons
+HOTKEY_LOOP_M5 = 53
+HOTKEY_LOOP_M3 = 54
+HOTKEY_LOOP_M1 = 55
 SEEK_ACTION_DELTAS = {
-    HOTKEY_SEEK_M10: -10.0, HOTKEY_SEEK_M5: -5.0, HOTKEY_SEEK_M1: -1.0,
-    HOTKEY_SEEK_P1: 1.0, HOTKEY_SEEK_P3: 3.0, HOTKEY_SEEK_P5: 5.0, HOTKEY_SEEK_P10: 10.0,
+    HOTKEY_SEEK_M10: -10.0, HOTKEY_SEEK_M5: -5.0, HOTKEY_SEEK_M3: -3.0,
+    HOTKEY_SEEK_M1: -1.0, HOTKEY_SEEK_P1: 1.0, HOTKEY_SEEK_P3: 3.0,
+    HOTKEY_SEEK_P5: 5.0, HOTKEY_SEEK_P10: 10.0,
 }
-TRANSPORT_LOOP_SECONDS = 3.0
+LOOP_ACTION_SECONDS = {
+    HOTKEY_LOOP_M10: 10.0, HOTKEY_LOOP_M5: 5.0,
+    HOTKEY_LOOP_M3: 3.0, HOTKEY_LOOP_M1: 1.0,
+}
+TRANSPORT_IDLE_SECONDS = 2.0
+_UNSET = object()
 VK_B = 0x42
 VK_N = 0x4E
 VK_V = 0x56
@@ -1070,10 +1080,11 @@ class Hud:
         self._transport_buttons: dict[int, object] = {}
         self._transport_paused = False
         self._transport_rate = 1.0
-        self._transport_loop = False
+        self._transport_loop_seconds: float | None = None
         self._transport_state = None
         self._transport_showing = False
-        self._transport_hide_at: float | None = None
+        self._transport_last_pointer: tuple[int, int] | None = None
+        self._transport_idle_until = 0.0
         if not enabled:
             return
         try:
@@ -1109,7 +1120,7 @@ class Hud:
             self._status_label = None
             self._hint_label = None
             # The transport controls live in their own separate, hidden bar
-            # that appears only while the mouse hovers the clip bar.
+            # that pops up while the mouse moves and hides when it rests.
             transport_overlay = tk.Toplevel(root)
             transport_overlay.withdraw()
             transport_overlay.overrideredirect(True)
@@ -1218,26 +1229,41 @@ class Hud:
         return box
 
     def _build_transport(self) -> None:
-        """Build the persistent second row of mouse-only playback controls."""
+        """Build the separate mouse-only transport bar."""
         tk = self._tk
         row = self._transport
         buttons = self._transport_buttons
 
-        def add_button(ident: int, text: str, font=("Segoe UI", 9, "bold"),
-                       padx=(0, 2)):
-            btn = tk.Label(row, text=text, fg="#f8fafc", bg="#334155",
-                           font=font, anchor="center", padx=5, pady=1,
+        def make_button(parent, ident: int, text: str,
+                        font=("Segoe UI", 9, "bold"), fg="#f8fafc",
+                        bg="#334155", padx=5, pady=1):
+            btn = tk.Label(parent, text=text, fg=fg, bg=bg, font=font,
+                           anchor="center", padx=padx, pady=pady,
                            cursor="hand2")
-            btn.pack(side="left", padx=padx)
             btn.bind("<Button-1>", lambda _event, key=ident: self._fire(key))
             buttons[ident] = btn
             return btn
 
-        for ident, text in (
-            (HOTKEY_SEEK_M10, "-10s"), (HOTKEY_SEEK_M5, "-5s"),
-            (HOTKEY_LOOP_BACK_3, "-3s"), (HOTKEY_SEEK_M1, "-1s"),
+        def add_button(ident: int, text: str, font=("Segoe UI", 9, "bold"),
+                       padx=(0, 2)):
+            btn = make_button(row, ident, text, font=font)
+            btn.pack(side="left", padx=padx)
+            return btn
+
+        for seek_ident, seek_text, loop_ident in (
+            (HOTKEY_SEEK_M10, "-10s", HOTKEY_LOOP_M10),
+            (HOTKEY_SEEK_M5, "-5s", HOTKEY_LOOP_M5),
+            (HOTKEY_SEEK_M3, "-3s", HOTKEY_LOOP_M3),
+            (HOTKEY_SEEK_M1, "-1s", HOTKEY_LOOP_M1),
         ):
-            add_button(ident, text)
+            stack = tk.Frame(row, bg="#0b0f17")
+            stack.pack(side="left", padx=(0, 2))
+            seek_btn = make_button(stack, seek_ident, seek_text)
+            seek_btn.pack(side="top", fill="x")
+            loop_btn = make_button(stack, loop_ident, "loop",
+                                   font=("Segoe UI", 8, "bold"),
+                                   fg="#cbd5e1", bg="#1e293b", padx=5, pady=0)
+            loop_btn.pack(side="top", fill="x", pady=(1, 0))
         self._transport_play = add_button(HOTKEY_PLAY_PAUSE, "Pause",
                                           padx=(8, 2))
         for idx, (ident, text) in enumerate((
@@ -1302,12 +1328,11 @@ class Hud:
         except Exception:
             logger.debug("transport lift failed", exc_info=True)
         self._transport_showing = True
-        self._transport_hide_at = None
 
     def _hide_transport(self) -> None:
         if getattr(self, "_transport_overlay", None) is None:
             return
-        self._transport_hide_at = None
+        self._transport_idle_until = 0.0
         if self._transport_showing:
             try:
                 self._transport_overlay.withdraw()
@@ -1315,9 +1340,10 @@ class Hud:
                 logger.debug("transport withdraw failed", exc_info=True)
         self._transport_showing = False
 
-    def _update_transport_hover(self, pointer: tuple[int, int] | None = None,
-                                now: float | None = None) -> None:
-        """Show the separate transport bar only while hovering the clip bar."""
+    def _update_transport_activity(self, pointer: tuple[int, int] | None = None,
+                                   now: float | None = None,
+                                   idle_seconds: float = TRANSPORT_IDLE_SECONDS) -> None:
+        """Show the transport bar on mouse movement; hide it after a short rest."""
         if getattr(self, "_transport_overlay", None) is None:
             return
         if now is None:
@@ -1326,26 +1352,39 @@ class Hud:
             self._hide_transport()
             return
         if pointer is None:
-            pointer = self._root.winfo_pointerxy()
+            try:
+                pointer = self._root.winfo_pointerxy()
+            except Exception:
+                self._hide_transport()
+                return
         try:
-            over_main = self._point_in_bounds(pointer, self._window_bounds(self._overlay))
-            over_transport = (self._transport_showing
-                              and self._point_in_bounds(
-                                  pointer, self._window_bounds(self._transport_overlay)))
-        except Exception:
+            px, py = int(pointer[0]), int(pointer[1])
+        except (TypeError, ValueError, IndexError):
             self._hide_transport()
             return
-        if over_main:
-            if not self._transport_showing:
-                self._show_transport()
-            self._transport_hide_at = None
-        elif over_transport:
-            self._transport_hide_at = None
-        elif self._transport_showing:
-            if self._transport_hide_at is None:
-                self._transport_hide_at = now + 0.35
-            elif now >= self._transport_hide_at:
+        previous = self._transport_last_pointer
+        self._transport_last_pointer = (px, py)
+        moved = (previous is not None
+                 and abs(px - previous[0]) + abs(py - previous[1]) >= 2)
+        if moved:
+            try:
+                region = (self._cached_rect if self._cached_rect is not None
+                          else self._window_bounds(self._overlay))
+                inside = self._point_in_bounds((px, py), region)
+                if not inside and self._transport_showing:
+                    inside = self._point_in_bounds(
+                        (px, py), self._window_bounds(self._transport_overlay))
+            except Exception:
+                inside = False
+            if inside:
+                self._transport_idle_until = now + idle_seconds
+                if not self._transport_showing:
+                    self._show_transport()
+            else:
                 self._hide_transport()
+        if (self._transport_showing and self._transport_idle_until
+                and now >= self._transport_idle_until):
+            self._hide_transport()
 
     def _paint(self, text: str, color: str,
                rect: tuple[int, int, int, int] | None) -> None:
@@ -1441,8 +1480,8 @@ class Hud:
             self._pinned_color = color
 
     def set_transport(self, paused: bool | None = None, rate: float | None = None,
-                      loop: bool | None = None) -> None:
-        """Update the transport row icon, speed label and -3s loop highlight."""
+                      loop_seconds: float | None | object = _UNSET) -> None:
+        """Update the transport play label, speed and active loop button."""
         if not self.enabled or not getattr(self, "_transport_buttons", None):
             return
         if paused is not None:
@@ -1453,19 +1492,31 @@ class Hud:
             except (TypeError, ValueError):
                 rate_value = 1.0
             self._transport_rate = max(0.01, rate_value)
-        if loop is not None:
-            self._transport_loop = bool(loop)
+        if loop_seconds is not _UNSET:
+            if loop_seconds is None:
+                self._transport_loop_seconds = None
+            else:
+                try:
+                    value = float(loop_seconds)
+                except (TypeError, ValueError):
+                    value = 0.0
+                self._transport_loop_seconds = value if value > 0 else None
+        active = self._transport_loop_seconds
         state = (self._transport_paused, round(self._transport_rate, 3),
-                 self._transport_loop)
+                 None if active is None else round(float(active), 3))
         if state == self._transport_state:
             return
         self._transport_state = state
         try:
             self._transport_play.config(text="Play" if self._transport_paused else "Pause")
             self._rate_label.config(text=f"{self._transport_rate:.2f}x")
-            loop_btn = self._transport_buttons.get(HOTKEY_LOOP_BACK_3)
-            if loop_btn is not None:
-                loop_btn.config(bg="#a855f7" if self._transport_loop else "#334155")
+            for ident, seconds in LOOP_ACTION_SECONDS.items():
+                btn = self._transport_buttons.get(ident)
+                if btn is None:
+                    continue
+                chosen = active is not None and abs(float(active) - float(seconds)) < 1e-6
+                btn.config(bg="#a855f7" if chosen else "#1e293b",
+                           fg="#ffffff" if chosen else "#cbd5e1")
             if self._transport_showing:
                 self._position_transport()
         except Exception:
@@ -1517,7 +1568,7 @@ class Hud:
                     if self._transport_showing:
                         self._position_transport()
                     self._rendered_rect = rect
-                self._update_transport_hover(now=now)
+                self._update_transport_activity(now=now)
             elif self._showing:
                 self._withdraw()
         except Exception:
@@ -1673,6 +1724,7 @@ class FastClipWorker:
         self.preview_active: bool = False
         self.preview_guard_until: float = 0.0
         self.quick_loop_range: tuple[float, float] | None = None
+        self.quick_loop_seconds: float | None = None
         self.quick_loop_guard_until: float = 0.0
         self.picker_open: bool = False
         self.picker_index: int = 0
@@ -1732,6 +1784,7 @@ class FastClipWorker:
             self.active_pid = None
             self.rc = None
             self.quick_loop_range = None
+            self.quick_loop_seconds = None
             self.quick_loop_guard_until = 0.0
 
     def _reset_frame_state(self) -> None:
@@ -1748,13 +1801,13 @@ class FastClipWorker:
         self._frame_last_frames = None
 
     def _clear_quick_loop(self) -> bool:
-        """Stop the repeating 3-second loop without touching playback."""
-        if self.quick_loop_range is None:
-            return False
+        """Stop the repeating transport loop without touching playback."""
+        had_loop = self.quick_loop_range is not None
         self.quick_loop_range = None
+        self.quick_loop_seconds = None
         self.quick_loop_guard_until = 0.0
         self._last_quick_poll = 0.0
-        return True
+        return had_loop
 
     def _clear_video(self) -> None:
         self.video_path = None
@@ -1768,6 +1821,7 @@ class FastClipWorker:
         self.preview_active = False
         self.preview_guard_until = 0.0
         self.quick_loop_range = None
+        self.quick_loop_seconds = None
         self.quick_loop_guard_until = 0.0
         self._last_quick_poll = 0.0
         self.picker_open = False
@@ -1798,6 +1852,7 @@ class FastClipWorker:
             self.preview_active = False
             self.preview_guard_until = 0.0
             self.quick_loop_range = None
+            self.quick_loop_seconds = None
             self.quick_loop_guard_until = 0.0
             self._last_quick_poll = 0.0
             self._stop_clip_play(quiet=True)
@@ -1952,7 +2007,9 @@ class FastClipWorker:
             "last_action": self.last_action,
             "last_result": self.message,
             "preview": "1" if self.preview_active else "0",
-            "loop3": "1" if self.quick_loop_range else "0",
+            "loop": "1" if self.quick_loop_range else "0",
+            "loop_seconds": ("" if self.quick_loop_seconds is None
+                             else f"{self.quick_loop_seconds:g}"),
             "picker": "1" if self.picker_open else "0",
             "picker_clip": "" if picker_entry is None else picker_entry.number,
             "detected_clip": "" if self.detected_clip is None else self.detected_clip.number,
@@ -2147,7 +2204,8 @@ class FastClipWorker:
             paused = bool(getattr(rc, "paused", False)) if rc is not None else False
             rate = float(getattr(rc, "rate", 1.0) or 1.0) if rc is not None else 1.0
             transport(paused=paused, rate=rate,
-                      loop=self.quick_loop_range is not None)
+                      loop_seconds=(self.quick_loop_seconds
+                                    if self.quick_loop_range is not None else None))
 
     # -- automatic clip detection while playing --------------------------
     def _clip_at_time(self, seconds: int | None) -> ClipEntry | None:
@@ -2402,6 +2460,7 @@ class FastClipWorker:
         self.preview_active = False
         self.preview_guard_until = 0.0
         self.quick_loop_range = None
+        self.quick_loop_seconds = None
         self.quick_loop_guard_until = 0.0
         self._last_quick_poll = 0.0
         self.picker_open = False
@@ -2828,13 +2887,15 @@ class FastClipWorker:
         logger.info("transport speed %s -> %.2fx", action, rate)
         self.save_state()
 
-    def handle_loop_back_3(self) -> None:
-        """-3s click: toggle a repeating loop over the last 3 seconds."""
-        if self.quick_loop_range is not None:
+    def handle_loop_span(self, seconds: float) -> None:
+        """Loop button under a minus seek: toggle a repeating last-N-seconds loop."""
+        span = float(seconds)
+        label = f"{span:g}s loop"
+        if self.quick_loop_range is not None and self.quick_loop_seconds == span:
             self._clear_quick_loop()
-            self.last_action = "3s loop off"
+            self.last_action = f"{label} off"
             self.message = "Ready"
-            logger.info("3s loop off")
+            logger.info("%s off", label)
             self.save_state()
             return
         if not self._require_video():
@@ -2845,20 +2906,22 @@ class FastClipWorker:
             self.fail("Lost connection to VLC: " + str(exc))
             return
         if current <= 0:
-            self.last_action = "3s loop: play a moment first"
+            self.last_action = f"{label}: play a moment first"
             self.message = "Ready"
-            logger.info("3s loop ignored at position %s", current)
+            logger.info("%s ignored at position %s", label, current)
             self.save_state()
             return
         end = float(current)
-        start = max(0.0, end - TRANSPORT_LOOP_SECONDS)
+        start = max(0.0, end - span)
         self._close_picker(quiet=True)
         self.stop_preview(quiet=True)
         self._stop_clip_play(quiet=True)
+        self._clear_quick_loop()
         resumed = self._resume_if_paused()
         if resumed is None:
             return
         self.quick_loop_range = (start, end)
+        self.quick_loop_seconds = span
         self.quick_loop_guard_until = time.monotonic() + 0.6
         self._last_quick_poll = 0.0
         try:
@@ -2867,9 +2930,9 @@ class FastClipWorker:
             self._clear_quick_loop()
             self.fail("Could not seek VLC: " + str(exc))
             return
-        self.last_action = f"3s loop {fmt_time(int(start))} - {fmt_time(int(end))}"
-        self.message = "3s loop"
-        logger.info("3s loop on: %s-%s (resumed=%s)", start, end, resumed)
+        self.last_action = f"{label} {fmt_time(int(start))} - {fmt_time(int(end))}"
+        self.message = label
+        logger.info("%s on: %s-%s (resumed=%s)", label, start, end, resumed)
         self.save_state()
 
     def _flash_loop_limit(self) -> None:
@@ -3146,11 +3209,14 @@ class FastClipWorker:
             logger.info(self.last_action)
             return
         if self.quick_loop_range is not None:
+            span = self.quick_loop_seconds
             self._clear_quick_loop()
-            self.last_action = "3s loop stopped"
+            text = (f"{span:g}s loop stopped" if span is not None
+                    else "Loop stopped")
+            self.last_action = text
             self.message = "Ready"
-            self.toast("3s loop stopped", color="#fbbf24")
-            logger.info("3s loop off (V)")
+            self.toast(text, color="#fbbf24")
+            logger.info("%s (V)", text)
             self.save_state()
             return
         had_loop = self.preview_active
@@ -3260,8 +3326,8 @@ class FastClipWorker:
             self.handle_frame_prev()
         elif ident in SEEK_ACTION_DELTAS:
             self.handle_relative_seek(SEEK_ACTION_DELTAS[ident])
-        elif ident == HOTKEY_LOOP_BACK_3:
-            self.handle_loop_back_3()
+        elif ident in LOOP_ACTION_SECONDS:
+            self.handle_loop_span(LOOP_ACTION_SECONDS[ident])
         elif ident == HOTKEY_PLAY_PAUSE:
             self.handle_play_pause()
         elif ident == HOTKEY_SPEED_SLOWER:
@@ -3461,13 +3527,13 @@ class FastClipWorker:
                         paused = False
                 if current is not None and current >= end and not paused:
                     try:
-                        logger.info("3s loop wrap: %s reached %s, seeking back to %s",
+                        logger.info("transport loop wrap: %s reached %s, seeking back to %s",
                                     current, end, start)
                         self._seek_absolute(start)
                         self.quick_loop_guard_until = time.monotonic() + 0.6
                     except RcError as exc:
                         self._clear_quick_loop()
-                        self.fail("3s loop lost VLC: " + str(exc))
+                        self.fail("Loop lost VLC: " + str(exc))
         if self.clip_play_mode and self.clip_play_entries:
             if now >= self.clip_play_guard_until and now - self._last_play_poll >= 0.12:
                 self._last_play_poll = now
@@ -3542,7 +3608,7 @@ def write_quit_state(data_dir: Path, status: str, message: str) -> None:
         "last_result": message, "updated": now, "version": VERSION,
         "video": "", "activated": "0", "phase": "idle", "a": "", "a_text": "", "last_start": "", "last_end": "",
         "last_clip": "", "last_saved": "0", "last_file": "", "saving": "", "output_dir": "",
-        "clips_file": "", "preview": "0", "loop3": "0", "picker": "0", "picker_clip": "",
+        "clips_file": "", "preview": "0", "loop": "0", "loop_seconds": "", "picker": "0", "picker_clip": "",
         "play_mode": "", "play_clip": "", "play_total": "", "play_pos": "",
     }
     lines = [f"{key}={sanitise_value(value)}" for key, value in snapshot.items()]
