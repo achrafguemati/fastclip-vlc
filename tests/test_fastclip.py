@@ -295,6 +295,19 @@ class PureHelperTests(unittest.TestCase):
         active[0] = False
         self.assertEqual(listener._desired_hotkeys(), {})
 
+    def test_hotkey_listener_registers_l_only_while_a_clip_is_detected(self):
+        import queue as queue_module
+        detect = [False]
+        listener = fw.HotkeyListener(queue_module.Queue(),
+                                     detect_state=lambda: detect[0])
+        self.assertNotIn(fw.HOTKEY_LOOP_DETECTED, listener._desired_hotkeys())
+        detect[0] = True
+        desired = listener._desired_hotkeys()
+        self.assertIn(fw.HOTKEY_LOOP_DETECTED, desired)
+        self.assertEqual(desired[fw.HOTKEY_LOOP_DETECTED], (0, fw.VK_L))
+        detect[0] = False
+        self.assertNotIn(fw.HOTKEY_LOOP_DETECTED, listener._desired_hotkeys())
+
 
 # ---------------------------------------------------------------------------
 # RC client against a fake VLC oldrc TCP server
@@ -1398,6 +1411,7 @@ class WorkerTests(unittest.TestCase):
 
         worker.on_new_input(str(v1))
         self.assertEqual([c.number for c in worker.clips], [1, 2])
+        rc.now = 1  # before the first saved clip
         worker.tick()
         # A video that already has saved clips starts automatically.
         self.assertTrue(worker.video_activated)
@@ -1423,6 +1437,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.snapshot()["clips_file"],
                          str(fw.clips_file_path(data, str(v2))))
         self.assertGreaterEqual(hud.hidden, hidden_before + 1)
+        rc.now = 0  # not inside video 2's saved clip (100-110)
         worker.tick()
         self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (1)")
         self.assertNotIn("Clip 2", hud.last_bar["text"])
@@ -1494,8 +1509,9 @@ class WorkerTests(unittest.TestCase):
         ])
         worker.on_new_input(str(v1))
         activate_worker(worker, data, v1)
+        rc.now = 0  # not inside video 1's saved clip (5-15)
         worker.tick()
-        self.assertIn("C clips (1)", hud.last_bar["text"])
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (1)")
 
         # VLC switches to video 2 while the helper is idle; the periodic
         # `status` poll must pick it up, load video 2's own clips, and show
@@ -1733,6 +1749,132 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.video_path, str(v1))
         self.assertTrue(worker.video_activated)
 
+    def test_clip_detection_bar_appears_inside_saved_clip_and_resets_after(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+        ]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+        # Normal playback before any saved clip -> plain Ready bar, no detection.
+        rc.now = 5
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertIsNone(worker.detected_clip)
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (2)")
+        self.assertEqual(worker.snapshot()["detected_clip"], "")
+
+        # Playback enters saved clip 2 -> the bar shows its number and L loop.
+        rc.now = 35
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 2)
+        self.assertEqual(hud.last_bar["text"],
+                         "Clip #2 here  00:30 - 00:40  |  L loop  |  C clips (2)")
+        self.assertEqual(hud.last_bar["color"], "#fbbf24")
+        self.assertEqual(worker.snapshot()["detected_clip"], 2)
+        self.assertEqual(worker.snapshot()["detected_start"], 30)
+        self.assertEqual(worker.snapshot()["detected_end"], 40)
+
+        # Playback leaves the clip -> the bar resets to normal at once.
+        rc.now = 45
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertIsNone(worker.detected_clip)
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (2)")
+
+        # The clip end is exclusive: exactly at the end it is already out.
+        rc.now = 40
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertIsNone(worker.detected_clip)
+        rc.now = 30
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 2)
+
+        # Seeking straight into another saved clip detects it just as fast.
+        rc.now = 12
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 1)
+        self.assertIn("Clip #1 here  00:10 - 00:25  |  L loop", hud.last_bar["text"])
+
+    def test_l_hotkey_loops_the_detected_clip_immediately(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+            fw.ClipEntry(3, 50, 60, r"C:\Clips\video - clip 3.mp4"),
+        ]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+        rc.now = 33
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 2)
+
+        # Pressing L (or clicking the L loop chip, same hotkey id) loops clip 2.
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_LOOP_DETECTED))
+        self.assertTrue(worker.preview_active)
+        self.assertIsNone(worker.detected_clip)
+        self.assertEqual(worker.last_range, (30, 40))
+        self.assertEqual(worker.last_clip_number, 2)
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(rc.seeks[-1], 30)
+        self.assertIn("Loop clip 2 SAVED", hud.shows[-1]["text"])
+        self.assertTrue(hud.shows[-1]["sticky"])
+        worker.tick()
+        self.assertIn("Loop clip 2 SAVED", hud.last_bar["text"])
+
+        # While looping, detection stays off even if the time is in a clip.
+        rc.now = 55
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertIsNone(worker.detected_clip)
+        self.assertIn("Loop clip 2 SAVED", hud.last_bar["text"])
+
+    def test_clip_detection_is_off_while_marking_or_picking(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+        ]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+        rc.now = 33
+        worker.handle_mark()  # pending start A
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertIsNone(worker.detected_clip)
+        self.assertIn("Start A 00:33", hud.last_bar["text"])
+        self.assertFalse(worker.dispatch_hotkey(fw.HOTKEY_LOOP_DETECTED))
+        self.assertIsNone(worker.last_range)
+
+        # Cancelling the start brings detection back on the next fast poll.
+        worker.handle_cancel()
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 2)
+        self.assertIn("L loop", hud.last_bar["text"])
+
+        # Picker open -> picker bar wins, detection is off.
+        worker.handle_picker_next()
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertIsNone(worker.detected_clip)
+        self.assertIn("Pick clip", hud.last_bar["text"])
+        worker.handle_picker_close()
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 2)
+
+        # New video resets any detected clip immediately.
+        other = tmp / "other.mp4"
+        worker.on_new_input(str(other))
+        self.assertIsNone(worker.detected_clip)
+
     def test_stop_flag_and_quit_state_files(self):
         tmp = Path(tempfile.mkdtemp())
         fw.write_quit_state(tmp, "stopped", "Stopped from the VLC panel")
@@ -1872,7 +2014,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.0")
+        self.assertEqual(desc.version, "2.1")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -1887,6 +2029,8 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("press N to jump to the next saved clip", g.FastClip.INSTRUCTIONS)
         self.assertIn("Videos that already have saved clips show the bar automatically", g.FastClip.INSTRUCTIONS)
         self.assertIn("Every key on the bar is also clickable", g.FastClip.INSTRUCTIONS)
+        self.assertIn("the bar shows that clip number with L loop", g.FastClip.INSTRUCTIONS)
+        self.assertIn("L = loop clip under playback", help_text)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
@@ -2263,6 +2407,12 @@ class HudStateTests(unittest.TestCase):
         self.assertIn(("00:10 - 00:20", None), items)
         self.assertIn(("ends in 7s", None), items)
         self.assertEqual(fw.hud_segments("! No saved clips"), ("! No saved clips", []))
+        # Detected-clip bar: L loop is a clickable chip too.
+        status, items = fw.hud_segments(
+            "Clip #2 here  00:30 - 00:40  |  L loop  |  C clips (2)")
+        self.assertEqual(status, "Clip #2 here  00:30 - 00:40")
+        self.assertEqual([(t, i) for t, i in items if i is not None],
+                         [("L", fw.HOTKEY_LOOP_DETECTED), ("C", fw.HOTKEY_PICKER)])
 
     def test_clicking_bar_chips_triggers_actions_with_the_mouse(self):
         hud = fw.Hud(enabled=True)

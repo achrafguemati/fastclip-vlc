@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -42,6 +42,7 @@ HOTKEY_SAVE = 2       # N
 HOTKEY_CANCEL = 3     # V
 HOTKEY_PREVIEW = 4    # M
 HOTKEY_PICKER = 5     # C
+HOTKEY_LOOP_DETECTED = 6  # L (only while playback is inside a saved clip)
 HOTKEY_LEFT = 20      # picker only
 HOTKEY_RIGHT = 21     # picker only
 HOTKEY_ENTER = 22     # picker only
@@ -59,6 +60,7 @@ VK_RETURN = 0x0D
 VK_F = 0x46
 VK_A = 0x41
 VK_ESCAPE = 0x1B
+VK_L = 0x4C
 
 HOTKEYS = {
     HOTKEY_A: (0, VK_B),
@@ -76,10 +78,15 @@ PICKER_HOTKEYS = {
     HOTKEY_ALL: (0, VK_A),
     HOTKEY_CLOSE: (0, VK_ESCAPE),
 }
+# L keeps its normal VLC meaning until playback enters a saved clip.
+DETECT_HOTKEYS = {
+    HOTKEY_LOOP_DETECTED: (0, VK_L),
+}
 HOTKEY_NAMES = {
     HOTKEY_A: "B", HOTKEY_SAVE: "N", HOTKEY_CANCEL: "V", HOTKEY_PREVIEW: "M",
     HOTKEY_PICKER: "C", HOTKEY_LEFT: "Left", HOTKEY_RIGHT: "Right",
     HOTKEY_ENTER: "Enter", HOTKEY_FULL: "F", HOTKEY_ALL: "A", HOTKEY_CLOSE: "Esc",
+    HOTKEY_LOOP_DETECTED: "L",
 }
 
 logger = logging.getLogger("fastclip")
@@ -422,12 +429,13 @@ class HotkeyListener(threading.Thread):
     """Own thread: registers global hotkeys only while VLC is active."""
 
     def __init__(self, events: "queue.Queue[int]", self_pid: int | None = None,
-                 picker_state=None, active_state=None):
+                 picker_state=None, active_state=None, detect_state=None):
         super().__init__(name="fastclip-hotkeys", daemon=True)
         self.events = events
         self.self_pid = self_pid if self_pid is not None else os.getpid()
         self.picker_state = picker_state
         self.active_state = active_state
+        self.detect_state = detect_state
         self._stop_event = threading.Event()
         self._registered = False
         self._registered_ids: set[int] = set()
@@ -461,6 +469,12 @@ class HotkeyListener(threading.Thread):
                     desired.update(PICKER_HOTKEYS)
             except Exception:
                 logger.debug("picker_state callback failed", exc_info=True)
+        if self.detect_state is not None:
+            try:
+                if self.detect_state():
+                    desired.update(DETECT_HOTKEYS)
+            except Exception:
+                logger.debug("detect_state callback failed", exc_info=True)
         return desired
 
     def _set_registered(self, desired: dict[int, tuple[int, int]]) -> None:
@@ -748,7 +762,7 @@ def split_hud_text(text: str) -> tuple[str, str]:
 BAR_KEY_IDS = {
     "B": HOTKEY_A, "N": HOTKEY_SAVE, "V": HOTKEY_CANCEL, "M": HOTKEY_PREVIEW,
     "C": HOTKEY_PICKER, "F": HOTKEY_FULL, "A": HOTKEY_ALL,
-    "Esc": HOTKEY_CLOSE, "Enter": HOTKEY_ENTER,
+    "Esc": HOTKEY_CLOSE, "Enter": HOTKEY_ENTER, "L": HOTKEY_LOOP_DETECTED,
 }
 
 
@@ -1192,12 +1206,14 @@ class FastClipWorker:
         self.clip_play_index: int = 0
         self.clip_play_guard_until: float = 0.0
         self.clip_play_time: int | None = None
+        self.detected_clip: ClipEntry | None = None
         self.jobs: list[ClipJob] = []
         self.clips: list[ClipEntry] = []
         self.clips_path: Path | None = None
         self._last_heartbeat = 0.0
         self._last_preview_poll = 0.0
         self._last_play_poll = 0.0
+        self._last_detect_poll = 0.0
         self._last_hint_check = 0.0
         self._last_activate_check = 0.0
         self._last_input_poll = 0.0
@@ -1249,6 +1265,7 @@ class FastClipWorker:
         self.clip_play_index = 0
         self.clip_play_guard_until = 0.0
         self.clip_play_time = None
+        self.detected_clip = None
         self.clips = []
         self.clips_path = None
         self.last_action = "Waiting for a video"
@@ -1271,6 +1288,8 @@ class FastClipWorker:
             self.preview_guard_until = 0.0
             self._stop_clip_play(quiet=True)
             self.picker_open = False
+            self.detected_clip = None
+            self._last_detect_poll = 0.0
             self.active_pid = pid
             self.rc = self._clients[pid]
         if path is None:
@@ -1420,6 +1439,9 @@ class FastClipWorker:
             "preview": "1" if self.preview_active else "0",
             "picker": "1" if self.picker_open else "0",
             "picker_clip": "" if picker_entry is None else picker_entry.number,
+            "detected_clip": "" if self.detected_clip is None else self.detected_clip.number,
+            "detected_start": "" if self.detected_clip is None else self.detected_clip.start,
+            "detected_end": "" if self.detected_clip is None else self.detected_clip.end,
             "play_mode": self.clip_play_mode,
             "play_clip": (self.clip_play_entries[self.clip_play_index].number
                           if self.clip_play_mode and self.clip_play_entries else ""),
@@ -1472,6 +1494,7 @@ class FastClipWorker:
         if not self.picker_open:
             return False
         self.picker_open = False
+        self.detected_clip = None
         if not quiet:
             self.last_action = "Clip picker closed"
             self.message = "Ready"
@@ -1488,6 +1511,7 @@ class FastClipWorker:
         self.clip_play_index = 0
         self.clip_play_guard_until = 0.0
         self.clip_play_time = None
+        self.detected_clip = None
         self.message = "Ready"
         if not quiet:
             self.last_action = "Clip playback stopped"
@@ -1571,6 +1595,12 @@ class FastClipWorker:
         if self.a is not None:
             return (f"Start A {fmt_time(self.a)}  |  B again = end + loop  |  V cancel",
                     "#fbbf24")
+        if self.detected_clip is not None and not self._range_saving(self.last_range):
+            entry = self.detected_clip
+            count = len(self.clips)
+            word = "clip" if count == 1 else "clips"
+            return (f"Clip #{entry.number} here  {fmt_time(entry.start)} - {fmt_time(entry.end)}  |  "
+                    f"L loop  |  C {word} ({count})", "#fbbf24")
         if self.last_range:
             start, end = self.last_range
             job = self._range_saving(self.last_range)
@@ -1594,6 +1624,76 @@ class FastClipWorker:
         setter = getattr(self.hud, "set_bar", None)
         if setter is not None:
             setter(text, color)
+
+    # -- automatic clip detection while playing --------------------------
+    def _clip_at_time(self, seconds: int | None) -> ClipEntry | None:
+        if seconds is None:
+            return None
+        for entry in self.clips:
+            if entry.start <= seconds < entry.end:
+                return entry
+        return None
+
+    def _set_detected_clip(self, entry: ClipEntry | None) -> None:
+        old = self.detected_clip
+        if entry is None and old is None:
+            return
+        if (entry is not None and old is not None and entry.number == old.number
+                and entry.start == old.start and entry.end == old.end):
+            return
+        self.detected_clip = entry
+        if entry is not None:
+            logger.info("clip detected: #%s at %s-%s", entry.number, entry.start, entry.end)
+        else:
+            logger.info("clip detection cleared")
+        self._refresh_bar()
+
+    def check_clip_detection(self) -> None:
+        """Show the clip number when playback enters a saved clip, then reset.
+
+        Runs several times a second while VLC plays normally. When the current
+        time is inside a saved clip the bar shows that clip and an L loop
+        option; when playback moves out of the clip the bar returns to its
+        normal state.
+        """
+        if (not self.video_activated or not self.clips or self.rc is None
+                or self.preview_active or self.clip_play_mode or self.picker_open
+                or self.a is not None or self._range_saving(self.last_range)):
+            self._set_detected_clip(None)
+            return
+        try:
+            current = self.rc.get_time()
+        except RcError:
+            current = None
+        self._set_detected_clip(self._clip_at_time(current))
+
+    def handle_loop_detected(self) -> None:
+        """L: loop the saved clip playback just entered (shown on the bar)."""
+        entry = self.detected_clip
+        if entry is None:
+            return
+        if not self._require_video():
+            return
+        self._loop_saved_entry(entry, source="detected")
+
+    def _loop_saved_entry(self, entry: ClipEntry, source: str = "picker") -> None:
+        """Loop one saved clip at once (picker C / detected L / next clip)."""
+        self._close_picker(quiet=True)
+        self.a = None
+        self.stop_preview(quiet=True)
+        self._stop_clip_play(quiet=True)
+        self.detected_clip = None
+        self.last_range = (entry.start, entry.end)
+        self.last_saved = True
+        self.last_clip_number = entry.number
+        self.last_file = entry.file
+        self.last_action = (f"Looping clip {entry.number}: "
+                            f"{fmt_time(entry.start)} - {fmt_time(entry.end)}")
+        self.message = "preview loop"
+        if self._start_loop(entry.start, entry.end):
+            self._show_loop_hud()
+            logger.info("%s loop clip %s: %s-%s", source, entry.number, entry.start, entry.end)
+        self.save_state()
 
     def handle_picker_next(self) -> None:
         """C: open the clip picker; press C again to loop the highlighted clip."""
@@ -1669,20 +1769,7 @@ class FastClipWorker:
             return
         self._close_picker(quiet=True)
         if mode == "loop":
-            self.a = None
-            self.stop_preview(quiet=True)
-            self._stop_clip_play(quiet=True)
-            self.last_range = (entry.start, entry.end)
-            self.last_saved = True
-            self.last_clip_number = entry.number
-            self.last_file = entry.file
-            self.last_action = (f"Looping clip {entry.number}: "
-                                f"{fmt_time(entry.start)} - {fmt_time(entry.end)}")
-            self.message = "preview loop"
-            if self._start_loop(entry.start, entry.end):
-                self._show_loop_hud()
-                logger.info("picker loop clip %s: %s-%s", entry.number, entry.start, entry.end)
-            self.save_state()
+            self._loop_saved_entry(entry, source="picker")
             return
         if mode not in ("full", "all"):
             self.save_state()
@@ -1792,6 +1879,8 @@ class FastClipWorker:
         self.clip_play_index = 0
         self.clip_play_guard_until = 0.0
         self.clip_play_time = None
+        self.detected_clip = None
+        self._last_detect_poll = 0.0
         self.clips_path = clips_file_path(self.data_dir, path)
         self.clips = load_clips(self.clips_path)
         if self.clips and self.active_pid is not None:
@@ -2219,6 +2308,7 @@ class FastClipWorker:
             return
         self.preview_active = False
         self.preview_guard_until = 0.0
+        self.detected_clip = None
         if not quiet:
             if self.last_range:
                 if self.last_saved:
@@ -2260,6 +2350,10 @@ class FastClipWorker:
             self.handle_picker_play("all")
         elif ident == HOTKEY_CLOSE:
             self.handle_picker_close()
+        elif ident == HOTKEY_LOOP_DETECTED:
+            if self.detected_clip is None:
+                return False
+            self.handle_loop_detected()
         else:
             return False
         return True
@@ -2443,6 +2537,9 @@ class FastClipWorker:
                     status()
                 except RcError:
                     pass
+        if now - self._last_detect_poll >= 0.15:
+            self._last_detect_poll = now
+            self.check_clip_detection()
         if now - self._last_hint_check >= 0.5:
             self._last_hint_check = now
             self.apply_video_hint()
@@ -2585,7 +2682,8 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
     # Mouse clicks on the bar's key chips feed the same queue as hotkeys.
     hud.on_action = events.put
     hotkeys = HotkeyListener(events, picker_state=lambda: worker.picker_open,
-                             active_state=lambda: worker.hotkeys_enabled())
+                             active_state=lambda: worker.hotkeys_enabled(),
+                             detect_state=lambda: worker.detected_clip is not None)
     hotkeys.start()
     worker.status = "running"
     worker.last_action = "Keyboard clipping ready"

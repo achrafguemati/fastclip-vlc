@@ -15,6 +15,7 @@ mouse only (click B to mark, B again to loop, N to save, C for clips, etc.).
 | **B** | First press marks the **start** at the current time. Press **B** again at the end to mark the range and **start looping A-B in VLC**. The clip is **not saved** yet. |
 | **N** | Save the marked or looping clip as the next numbered file: clip 1, clip 2, clip 3... The loop keeps playing and the on-screen bar turns green. **While a saved clip is looping or playing full/all, N = next saved clip** (jumps at once and wraps around). While the picker is open, N moves the selection to the next clip. |
 | **M** | Replay the last marked or saved clip on loop. Press **M** again to stop looping. |
+| **L** | **Only while normal playback is inside a saved clip**: the bar shows `Clip #3 here ... | L loop`; press **L** (or click **L loop** on the bar) to start looping that clip at once. Outside saved clips **L** keeps its normal VLC meaning. |
 | **C** | Open the saved-clip picker on the last/newest saved clip. Press **C** again to **loop the highlighted clip right away** - no Enter needed. |
 | **Left / Right** | While the picker is open: choose the previous / next saved clip (wraps around). |
 | **F** | While the picker is open: play the highlighted clip **fully once**, then normal playback continues. |
@@ -23,11 +24,20 @@ mouse only (click B to mark, B again to loop, N to save, C for clips, etc.).
 | **V** | Stop the loop. An unsaved mark is discarded; a saved clip stays in the list. With no loop, **V** clears a pending start. |
 
 The picker keys (**Left / Right / F / A / Esc**) are only grabbed while the
-picker is open, so arrows, **F** (fullscreen), **A** (aspect), Enter and **Esc**
+picker is open, and **L** is only grabbed while a saved clip is detected under
+playback, so arrows, **F** (fullscreen), **A** (aspect), **L**, Enter and **Esc**
 keep their normal VLC meaning the rest of the time. Enter still works as an
 alias for **C** while the picker is open. If nothing is
 playing or the video is paused, the picker and **B** resume playback
 automatically.
+
+- **Automatic clip detection while playing.** While a video plays normally,
+  FastClip checks the playback time about 7 times a second. The moment playback
+  enters one of the video's saved clips, the bar changes to
+  `Clip #3 here  00:42 - 00:58  |  L loop  |  C clips (3)`. Press **L** or click
+  **L loop** to loop that clip. When playback leaves the clip, the bar resets
+  to its normal state by itself; entering another saved clip shows that clip
+  number instead.
 
 - **B** marks a new clip any time. If a loop is running, pressing **B** stops
   it and discards any unsaved mark. Saved clips are never deleted.
@@ -101,6 +111,7 @@ return. The left side shows the current state in colour; the right side shows
 **only the keys that work right now**, each as a clickable chip, for example:
 
 - `Ready  |  B start / end = loop  |  C clips (2)`
+- `Clip #2 here  00:42 - 00:58  |  L loop  |  C clips (3)` (playback is inside saved clip 2)
 - `Start A 00:42  |  B again = end + loop  |  V cancel`
 - `Loop 00:42 - 00:58  |  N save  |  V cancel  |  B new start`
 - `Saving clip 3  |  loop 00:42 - 00:58  |  V stop`
@@ -114,8 +125,9 @@ return. The left side shows the current state in colour; the right side shows
 Click any key chip on the bar with the mouse to do exactly what that key does:
 `B` marks start/end and loops, `N` saves or jumps to the next clip, `C` opens
 the picker, `Left`/`Right` choose, `F` plays full, `A` plays all, `M` replays
-the loop, `V` stops or closes. Clicking a chip does not take focus away from
-VLC, so keyboard keys keep working too.
+the loop, `L` loops the clip detected under playback, `V` stops or closes.
+Clicking a chip does not take focus away from VLC, so keyboard keys keep
+working too.
 
 Short messages (saved, jumped, errors) appear on the same bar for a moment and
 then the persistent bar returns automatically.
@@ -147,11 +159,12 @@ VLC loads its Lua extensions and `vlcrc` settings at startup.
 
 ## Use
 
-1. Play a local video in VLC. Nothing is shown and FastClip keys are off until
-   you start it for this video.
-2. Open **View > FastClip** once. The helper starts, the bar appears and the
-   panel shows `Helper: ACTIVE` with this video's saved clips (if any). You can
-   close the panel; the helper keeps running. When you open another video,
+1. Play a local video in VLC. A video that already has saved clips shows the
+   bar automatically; a new video with no clips keeps the bar hidden and its
+   keys off until you click **View > FastClip** once for it.
+2. **View > FastClip** starts the helper for the video currently playing and
+   shows `Helper: ACTIVE` with this video's saved clips (if any). You can close
+   the panel; the helper keeps running. When you open a new video with no clips,
    click **View > FastClip** once for that video to start again.
 3. Press **B** at the clip start, then **B** at the clip end. VLC jumps back
    to A and plays that range on loop.
