@@ -61,10 +61,11 @@ if (Test-Path $vlcrc) {
     if ($text -match '(?m)^extraintf=([^\r\n]*)') {
         $modules = @($Matches[1].Split(':') | Where-Object { $_ -ne '' })
         if ($modules -notcontains 'rc') { $modules += 'rc' }
+        if ($modules -notcontains 'luacli') { $modules += 'luacli' }
         $text = [regex]::Replace($text, '(?m)^extraintf=[^\r\n]*', 'extraintf=' + ($modules -join ':'))
     } else {
         if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += $newline }
-        $text += 'extraintf=rc' + $newline
+        $text += 'extraintf=rc:luacli' + $newline
     }
     if ($text -match '(?m)^rc-host=') {
         $text = [regex]::Replace($text, '(?m)^rc-host=[^\r\n]*', 'rc-host=127.0.0.1:0')
@@ -118,4 +119,4 @@ if ($vlcWasRunning) {
 } else {
     Write-Host 'Open VLC, then use View > FastClip.'
 }
-Write-Host 'Videos with saved clips show the bar automatically; click View > FastClip once for a new video (each VLC window controls only its own video). Keys while VLC is active: B = start, B again = end + loop, N = save / next clip, C = clips (C opens, Left/Right choose, C again loops, F full, A all), M = replay loop, L = loop the clip the bar detects under playback, B inside a detected clip starts a new clip, A = previous frame (E stays the VLC next frame; inside the picker A = play all), V = stop / close. Loop bar: the + / - buttons beside the times move the loop start / end by 1 second and jump VLC there paused (unsaved loops only). Mouse: every key shown on the bar can be clicked. Move the mouse to show a separate mouse-only transport bar (it hides about 2 seconds after the mouse stops): -10s/-5s/-3s/-1s, Play/Pause, +1s/+3s/+5s/+10s, Slower/Faster/1x, with a loop button under each minus button to repeat the last 10/5/3/1 seconds until clicked again.'
+Write-Host 'Videos with saved clips show the bar automatically; click View > FastClip once for a new video (each VLC window controls only its own video). Keys while VLC is active: B = start, B again = end + loop, N = save / next clip, C = clips (C opens, Left/Right choose, C again loops, F full, A all), M = replay loop, L = loop the clip the bar detects under playback, B inside a detected clip starts a new clip, A = previous frame (E stays the VLC next frame; inside the picker A = play all), V = stop / close. Loop bar: the + / - buttons beside the times move the loop start / end by 1 second and jump VLC there paused (unsaved loops only). Mouse: every key shown on the bar can be clicked. Move the mouse to show a separate mouse-only transport bar (it hides about 2 seconds after the mouse stops, but stays while hovered): -10s/-5s/-3s/-1s, Play/Pause, +1s/+3s/+5s/+10s, Slower/Faster/1x. Clicking a minus button reveals its loop button underneath (e.g. -3s -> loop 3s) to repeat those last seconds. Slower/Faster change speed by exactly 0.05x per click (restart VLC once after installing so its Lua CLI loads).'

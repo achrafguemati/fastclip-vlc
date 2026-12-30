@@ -45,17 +45,21 @@ automatically.
 
 - **Mouse transport bar (shows when the mouse moves).** A separate mouse-only
   bar sits just below the clip bar. Move the mouse over the VLC window and it
-  pops up; stop moving and it hides about 2 seconds later, like VLC's
-  fullscreen controls. It sits apart from the clip bar and contains:
+  pops up; stop moving away from the bar and it hides about 2 seconds later,
+  like VLC's fullscreen controls. While the pointer hovers on the transport
+  bar it stays visible even if the mouse is still. It sits apart from the clip
+  bar and contains:
   `[-10s] [-5s] [-3s] [-1s] [Play/Pause] [+1s] [+3s] [+5s] [+10s] | [Slower] 1.00x [Faster] [1x]`
-  with a small **loop** button under each of **-10s, -5s, -3s, -1s**.
   Clicking a time button jumps VLC forward or back by that many seconds
-  (clamped to the video); the middle button toggles play/pause. **Slower** and
-  **Faster** halve/double the playback speed, **1x** resets it, and the current
-  speed is shown between them. Click a **loop** button to repeat the last 10,
-  5, 3 or 1 seconds again and again until you click it again; only one loop
-  runs at a time, its button stays purple while on, and other seeks or clip
-  actions cancel it. This bar is mouse-only and never takes focus away from VLC.
+  (clamped to the video); the middle button toggles play/pause. Clicking any
+  minus button reveals a small **loop** button directly under that button
+  (for example click **-3s** and **loop 3s** appears beneath it). Click it to
+  repeat the last 10, 5, 3 or 1 seconds again and again until you click it
+  again; its button stays purple while on, and other seeks or clip actions
+  cancel it. **Slower** and **Faster** change the playback speed by exactly
+  **0.05x** per click (0.25x to 4.00x), **1x** resets it, and the current
+  speed is shown between them. This bar is mouse-only and never takes focus
+  away from VLC.
 
 - **Frame stepping (A / E), not shown on the bar.** Press **E** as usual in VLC
   for the next frame, and **A** to step one frame back. Pressing **A** pauses
@@ -186,9 +190,10 @@ The installer:
 1. Copies `fastclip_worker.py` to `%LOCALAPPDATA%\FastClip\`.
 2. Copies `lua\fastclip.lua` to `%APPDATA%\vlc\lua\extensions\fastclip.lua`.
 3. Writes `%LOCALAPPDATA%\FastClip\config.ini` with the real `pythonw.exe`.
-4. Backs up `vlcrc` and enables VLC's local remote control by changing
-   `extraintf=pause_click` to `extraintf=pause_click:rc` and setting
-   `rc-host=127.0.0.1:42121` and `rc-quiet=1`.
+4. Backs up `vlcrc` and enables VLC's local remote control and Lua CLI by
+   changing `extraintf=pause_click` to `extraintf=pause_click:rc:luacli` and
+   setting `rc-host=127.0.0.1:0` and `rc-quiet=1`. The Lua CLI is what lets
+   **Slower / Faster** change speed by exactly 0.05x.
 
 **Fully quit VLC (Ctrl+Q or close every VLC window) and reopen it** before
 using the new version. Reinstalling files while VLC is running is not enough:
@@ -244,8 +249,11 @@ The helper exits by itself when VLC closes.
 - **Helper not active** - open **View > FastClip** and click **Start Keyboard
   Clipping**. Check `%LOCALAPPDATA%\FastClip\fastclip.log`.
 - **"VLC remote control is not reachable"** - the `vlcrc` settings are not
-  active. Confirm `extraintf=pause_click:rc`, `rc-host=127.0.0.1:0` and
+  active. Confirm `extraintf=pause_click:rc:luacli`, `rc-host=127.0.0.1:0` and
   `rc-quiet=1`, then fully restart VLC.
+- **Speed buttons say restart VLC** - version 2.8.0 changes speed through
+  VLC's Lua CLI, which only loads at VLC startup. Fully quit and reopen VLC
+  once after installing.
 - **Hotkeys do nothing** - make sure the VLC video window is in front (not a
   browser or Explorer). Look for `hotkeys registered` in `fastclip.log`. If it
   says a key could not be registered, another program is using that letter as
@@ -263,7 +271,7 @@ The helper exits by itself when VLC closes.
 1. In VLC, click **Stop Helper** and close VLC.
 2. Delete `%APPDATA%\vlc\lua\extensions\fastclip.lua`.
 3. Delete `%LOCALAPPDATA%\FastClip`.
-4. In `%APPDATA%\vlc\vlcrc`, change `extraintf=pause_click:rc` back to
+4. In `%APPDATA%\vlc\vlcrc`, change `extraintf=pause_click:rc:luacli` back to
    `extraintf=pause_click`, or restore the backup
    `vlcrc.before-fastclip-*` made by the installer. Restart VLC.
 

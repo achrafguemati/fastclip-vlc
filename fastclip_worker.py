@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -85,6 +85,9 @@ LOOP_ACTION_SECONDS = {
     HOTKEY_LOOP_M3: 3.0, HOTKEY_LOOP_M1: 1.0,
 }
 TRANSPORT_IDLE_SECONDS = 2.0
+SPEED_STEP = 0.05
+SPEED_MIN = 0.25
+SPEED_MAX = 4.0
 _UNSET = object()
 VK_B = 0x42
 VK_N = 0x4E
@@ -551,14 +554,42 @@ def tcp_listening_ports() -> dict[int, list[int]]:
     return result
 
 
-def discover_vlc_ports() -> dict[int, int]:
-    """Return {vlc.exe pid: RC listening port} for every controllable VLC."""
+_VLC_INTERFACE_CACHE: dict[int, tuple[tuple[int, ...], dict[str, int]]] = {}
+
+
+def probe_vlc_port(port: int, timeout: float = 0.2) -> str | None:
+    """Tell whether a VLC listening port is the oldrc ('rc') or Lua CLI ('cli')."""
+    try:
+        sock = socket.create_connection((RC_HOST, int(port)), timeout=timeout)
+    except OSError:
+        return None
+    try:
+        sock.settimeout(timeout)
+        try:
+            data = sock.recv(512)
+        except socket.timeout:
+            return "rc"
+        except OSError:
+            return None
+        if b"VLC media player" in data or b"Command Line Interface" in data:
+            return "cli"
+        return "rc"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def discover_vlc_interfaces() -> dict[int, dict[str, int]]:
+    """Return {vlc.exe pid: {'rc': port, 'cli': port}} for running VLC windows."""
     try:
         listeners = tcp_listening_ports()
     except Exception:
         logger.debug("TCP listener discovery failed", exc_info=True)
         return {}
-    result: dict[int, int] = {}
+    result: dict[int, dict[str, int]] = {}
+    live_pids: set[int] = set()
     for pid, ports in listeners.items():
         if pid <= 4 or not ports:
             continue
@@ -567,8 +598,36 @@ def discover_vlc_ports() -> dict[int, int]:
                 continue
         except Exception:
             continue
-        result[pid] = ports[0]
+        live_pids.add(pid)
+        port_key = tuple(sorted(int(p) for p in ports))
+        cached = _VLC_INTERFACE_CACHE.get(pid)
+        if cached is not None and cached[0] == port_key:
+            interfaces = dict(cached[1])
+        else:
+            interfaces = {}
+            for port in port_key:
+                kind = probe_vlc_port(port)
+                if kind and kind not in interfaces:
+                    interfaces[kind] = port
+            _VLC_INTERFACE_CACHE[pid] = (port_key, dict(interfaces))
+        if interfaces:
+            result[pid] = interfaces
+    for pid in list(_VLC_INTERFACE_CACHE):
+        if pid not in live_pids:
+            _VLC_INTERFACE_CACHE.pop(pid, None)
     return result
+
+
+def discover_vlc_ports() -> dict[int, int]:
+    """Return {vlc.exe pid: oldrc listening port} for every controllable VLC."""
+    return {pid: ifaces["rc"] for pid, ifaces in discover_vlc_interfaces().items()
+            if "rc" in ifaces}
+
+
+def discover_vlc_cli_ports() -> dict[int, int]:
+    """Return {vlc.exe pid: Lua CLI listening port} for VLC windows with luacli."""
+    return {pid: ifaces["cli"] for pid, ifaces in discover_vlc_interfaces().items()
+            if "cli" in ifaces}
 
 
 class HotkeyListener(threading.Thread):
@@ -704,6 +763,57 @@ class HotkeyListener(threading.Thread):
 
 class RcError(Exception):
     pass
+
+
+class CliClient:
+    """Short-lived client for VLC 3's Lua CLI, used for exact playback rates."""
+
+    def __init__(self, host: str = RC_HOST, port: int = 0, timeout: float = 0.8):
+        self.host = host
+        self.port = int(port or 0)
+        self.timeout = timeout
+
+    def _read_prompt(self, sock: socket.socket) -> bytes | None:
+        data = b""
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            sock.settimeout(max(0.02, remaining))
+            try:
+                chunk = sock.recv(1024)
+            except (socket.timeout, OSError):
+                return None
+            if not chunk:
+                return None
+            data += chunk
+            if data.rstrip().endswith(b">"):
+                return data
+        return None
+
+    def set_rate(self, rate: float) -> bool:
+        """Set an absolute playback rate; return True when VLC accepted it."""
+        try:
+            value = float(rate)
+        except (TypeError, ValueError):
+            return False
+        if value <= 0 or not self.port:
+            return False
+        try:
+            with socket.create_connection((self.host, self.port),
+                                          timeout=self.timeout) as sock:
+                banner = self._read_prompt(sock)
+                if not banner or b"VLC media player" not in banner:
+                    return False
+                sock.sendall(f"rate {value:.3f}\n".encode("ascii"))
+                response = self._read_prompt(sock)
+                if response is None:
+                    return False
+                lowered = response.lower()
+                if b"error" in lowered or b"unknown command" in lowered:
+                    return False
+                return True
+        except OSError:
+            return False
 
 
 class RcClient:
@@ -1078,9 +1188,11 @@ class Hud:
         self._transport_frame = None
         self._transport = None
         self._transport_buttons: dict[int, object] = {}
+        self._transport_loop_buttons: dict[float, object] = {}
         self._transport_paused = False
         self._transport_rate = 1.0
         self._transport_loop_seconds: float | None = None
+        self._transport_loop_hint: float | None = None
         self._transport_state = None
         self._transport_showing = False
         self._transport_last_pointer: tuple[int, int] | None = None
@@ -1205,6 +1317,11 @@ class Hud:
 
     def _fire(self, ident: int) -> None:
         """Run a bar key chip click (queued as the same action as that key)."""
+        delta = SEEK_ACTION_DELTAS.get(ident)
+        if delta is not None and delta < 0:
+            # Clicking a minus seek reveals only its own loop button underneath.
+            self._transport_loop_hint = abs(float(delta))
+            self._apply_transport_loop_buttons()
         callback = self.on_action
         if callback is None:
             return
@@ -1263,7 +1380,8 @@ class Hud:
             loop_btn = make_button(stack, loop_ident, "loop",
                                    font=("Segoe UI", 8, "bold"),
                                    fg="#cbd5e1", bg="#1e293b", padx=5, pady=0)
-            loop_btn.pack(side="top", fill="x", pady=(1, 0))
+            # Loop buttons stay hidden until their minus seek is clicked.
+            self._transport_loop_buttons[LOOP_ACTION_SECONDS[loop_ident]] = loop_btn
         self._transport_play = add_button(HOTKEY_PLAY_PAUSE, "Pause",
                                           padx=(8, 2))
         for idx, (ident, text) in enumerate((
@@ -1340,6 +1458,30 @@ class Hud:
                 logger.debug("transport withdraw failed", exc_info=True)
         self._transport_showing = False
 
+    def _apply_transport_loop_buttons(self) -> None:
+        """Show the loop button only under the selected minus seek button."""
+        if not getattr(self, "_transport_loop_buttons", None):
+            return
+        hint = self._transport_loop_hint
+        active = self._transport_loop_seconds
+        try:
+            for seconds, btn in self._transport_loop_buttons.items():
+                selected = hint is not None and abs(seconds - float(hint)) < 1e-6
+                if selected:
+                    is_active = (active is not None
+                                 and abs(float(active) - seconds) < 1e-6)
+                    btn.config(text=f"loop {seconds:g}s",
+                               bg="#a855f7" if is_active else "#1e293b",
+                               fg="#ffffff" if is_active else "#cbd5e1")
+                    if btn.winfo_manager() != "pack":
+                        btn.pack(side="top", fill="x", pady=(1, 0))
+                elif btn.winfo_manager() == "pack":
+                    btn.pack_forget()
+            if self._transport_showing:
+                self._position_transport()
+        except Exception:
+            logger.debug("transport loop buttons failed", exc_info=True)
+
     def _update_transport_activity(self, pointer: tuple[int, int] | None = None,
                                    now: float | None = None,
                                    idle_seconds: float = TRANSPORT_IDLE_SECONDS) -> None:
@@ -1362,6 +1504,18 @@ class Hud:
         except (TypeError, ValueError, IndexError):
             self._hide_transport()
             return
+        # While the pointer hovers on the transport bar, keep it visible even
+        # when the mouse is completely still.
+        if self._transport_showing:
+            try:
+                hovering = self._point_in_bounds(
+                    (px, py), self._window_bounds(self._transport_overlay))
+            except Exception:
+                hovering = False
+            if hovering:
+                self._transport_idle_until = now + idle_seconds
+                self._transport_last_pointer = (px, py)
+                return
         previous = self._transport_last_pointer
         self._transport_last_pointer = (px, py)
         moved = (previous is not None
@@ -1380,8 +1534,10 @@ class Hud:
                 self._transport_idle_until = now + idle_seconds
                 if not self._transport_showing:
                     self._show_transport()
-            else:
-                self._hide_transport()
+            elif self._transport_showing:
+                # Moving out does not hide the bar at once: it hides only
+                # after the pointer has left it and rests for the idle delay.
+                self._transport_idle_until = now + idle_seconds
         if (self._transport_showing and self._transport_idle_until
                 and now >= self._transport_idle_until):
             self._hide_transport()
@@ -1502,23 +1658,19 @@ class Hud:
                     value = 0.0
                 self._transport_loop_seconds = value if value > 0 else None
         active = self._transport_loop_seconds
+        if active is not None and self._transport_loop_hint is None:
+            self._transport_loop_hint = float(active)
+        hint = self._transport_loop_hint
         state = (self._transport_paused, round(self._transport_rate, 3),
-                 None if active is None else round(float(active), 3))
+                 None if active is None else round(float(active), 3),
+                 None if hint is None else round(float(hint), 3))
         if state == self._transport_state:
             return
         self._transport_state = state
         try:
             self._transport_play.config(text="Play" if self._transport_paused else "Pause")
             self._rate_label.config(text=f"{self._transport_rate:.2f}x")
-            for ident, seconds in LOOP_ACTION_SECONDS.items():
-                btn = self._transport_buttons.get(ident)
-                if btn is None:
-                    continue
-                chosen = active is not None and abs(float(active) - float(seconds)) < 1e-6
-                btn.config(bg="#a855f7" if chosen else "#1e293b",
-                           fg="#ffffff" if chosen else "#cbd5e1")
-            if self._transport_showing:
-                self._position_transport()
+            self._apply_transport_loop_buttons()
         except Exception:
             logger.debug("transport update failed", exc_info=True)
 
@@ -1692,7 +1844,7 @@ def save_clips(path: Path | None, entries: list[ClipEntry]) -> None:
 class FastClipWorker:
     def __init__(self, data_dir: Path, settings: dict, rc: RcClient,
                  hud: Hud, on_state=None, on_finished=None,
-                 active_pid: int = 0, discover_fn=None):
+                 active_pid: int = 0, discover_fn=None, discover_cli_fn=None):
         self.data_dir = data_dir
         self.settings = settings
         self.rc = rc
@@ -1704,6 +1856,8 @@ class FastClipWorker:
         self._client_paths: dict[int, str] = {}
         self._activated: set[tuple[int, str]] = set()
         self.discover_fn = discover_fn
+        self.discover_cli_fn = discover_cli_fn
+        self._cli_ports: dict[int, int] = {}
         self._multi_instance = discover_fn is not None
         self._last_instance_scan = 0.0
         self._register_client(active_pid, rc)
@@ -1775,6 +1929,7 @@ class FastClipWorker:
     def drop_client(self, pid: int) -> None:
         client = self._clients.pop(pid, None)
         self._client_paths.pop(pid, None)
+        self._cli_ports.pop(pid, None)
         if client is not None:
             try:
                 client.close()
@@ -1894,6 +2049,12 @@ class FastClipWorker:
         except Exception:
             logger.debug("VLC instance discovery failed", exc_info=True)
             return
+        if self.discover_cli_fn is not None:
+            try:
+                self._cli_ports = {int(pid): int(port) for pid, port in
+                                   dict(self.discover_cli_fn() or {}).items()}
+            except Exception:
+                logger.debug("VLC CLI discovery failed", exc_info=True)
         if 0 in self._clients and any(pid != 0 for pid in ports):
             self.drop_client(0)
         for pid in list(self._clients):
@@ -2851,44 +3012,53 @@ class FastClipWorker:
         logger.info("transport: %s", self.last_action)
         self.save_state()
 
+    def _set_cli_rate(self, rate: float) -> bool:
+        """Send an absolute rate to the focused VLC's Lua CLI port."""
+        port = self._cli_ports.get(self.active_pid)
+        if not port:
+            return False
+        return CliClient(RC_HOST, int(port), timeout=0.8).set_rate(rate)
+
     def handle_speed(self, action: str) -> None:
-        """Transport Slower/Faster/1x buttons using VLC's playlist rate."""
+        """Transport Slower/Faster/1x buttons: exact 0.05x steps via VLC CLI."""
         if not self._require_video():
             return
         try:
-            was_paused = self.rc.is_paused()
-            if was_paused:
-                self.rc.resume_if_paused()
-                self._forget_frame_position()
-            try:
-                if action == "faster":
-                    ok = self.rc.faster()
-                elif action == "slower":
-                    ok = self.rc.slower()
-                elif action == "normal":
-                    ok = self.rc.normal_speed()
-                else:
-                    ok = False
-            finally:
-                if was_paused:
-                    self.rc.pause_now()
-        except RcError as exc:
-            self.fail("Lost connection to VLC: " + str(exc))
+            current = float(getattr(self.rc, "rate", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            current = 1.0
+        base = round(current / SPEED_STEP) * SPEED_STEP
+        base = max(SPEED_MIN, min(SPEED_MAX, round(base, 2)))
+        if action == "faster":
+            target = min(SPEED_MAX, round(base + SPEED_STEP, 2))
+        elif action == "slower":
+            target = max(SPEED_MIN, round(base - SPEED_STEP, 2))
+        elif action == "normal":
+            target = 1.0
+        else:
             return
-        if not ok:
-            self.last_action = "Speed was not changed"
-            self.message = "speed unchanged"
-            logger.info("transport speed %s refused by VLC", action)
+        if not self._cli_ports.get(self.active_pid):
+            self.last_action = "Speed 0.05x needs VLC CLI (restart VLC)"
+            self.message = "restart VLC to change speed by 0.05x"
+            logger.info("transport speed %s: no CLI port for pid=%s",
+                        action, self.active_pid)
             self.save_state()
             return
-        rate = float(getattr(self.rc, "rate", 1.0) or 1.0)
-        self.last_action = f"Speed {rate:.2f}x"
+        if not self._set_cli_rate(target):
+            self.last_action = "Speed was not changed"
+            self.message = "speed unchanged"
+            logger.info("transport speed %s -> %.2fx refused by VLC CLI",
+                        action, target)
+            self.save_state()
+            return
+        self.rc.rate = target
+        self.last_action = f"Speed {target:.2f}x"
         self.message = "ok"
-        logger.info("transport speed %s -> %.2fx", action, rate)
+        logger.info("transport speed %s -> %.2fx", action, target)
         self.save_state()
 
     def handle_loop_span(self, seconds: float) -> None:
-        """Loop button under a minus seek: toggle a repeating last-N-seconds loop."""
+        """On-demand loop button under the last clicked minus seek: toggle last-N loop."""
         span = float(seconds)
         label = f"{span:g}s loop"
         if self.quick_loop_range is not None and self.quick_loop_seconds == span:
@@ -3684,7 +3854,8 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
 
     worker = FastClipWorker(data_dir, settings, rc, hud, on_finished=finish,
                             active_pid=initial_pid if initial_pid is not None else 0,
-                            discover_fn=discover_vlc_ports)
+                            discover_fn=discover_vlc_ports,
+                            discover_cli_fn=discover_vlc_cli_ports)
     # Probe VLC once so a video already playing is picked up immediately.
     # VLC's `status` command echoes the current `new input: file:///...` line.
     try:

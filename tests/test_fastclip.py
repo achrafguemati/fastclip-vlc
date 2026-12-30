@@ -1824,9 +1824,20 @@ class WorkerTests(unittest.TestCase):
     def test_discover_vlc_ports_maps_only_vlc_listeners(self):
         listeners = {10: [42121, 999], 20: [52746], 30: [80], 4: [123]}
         names = {10: "vlc.exe", 20: "VLC.EXE", 30: "chrome.exe", 4: "System"}
+        kinds = {42121: "rc", 999: "cli", 52746: "rc", 80: "cli", 123: "rc"}
+        probe = mock.Mock(side_effect=lambda port: kinds.get(port))
         with mock.patch.object(fw, "tcp_listening_ports", return_value=listeners), \
-             mock.patch.object(fw, "process_image_name", side_effect=lambda pid: names.get(pid, "")):
+             mock.patch.object(fw, "process_image_name", side_effect=lambda pid: names.get(pid, "")), \
+             mock.patch.object(fw, "probe_vlc_port", probe), \
+             mock.patch.dict(fw._VLC_INTERFACE_CACHE, {}, clear=True):
             self.assertEqual(fw.discover_vlc_ports(), {10: 42121, 20: 52746})
+            # The second call reuses the cached port classification.
+            self.assertEqual(fw.discover_vlc_cli_ports(), {10: 999})
+            self.assertEqual(probe.call_count, 3)
+            self.assertEqual(fw._VLC_INTERFACE_CACHE[10][1], {"rc": 42121, "cli": 999})
+            # The HTTP-looking port on Chrome's pid is never probed.
+            probed = sorted(call.args[0] for call in probe.call_args_list)
+            self.assertEqual(probed, [999, 42121, 52746])
 
     def test_activation_prefers_matching_video_over_other_foreground_vlc(self):
         tmp = Path(tempfile.mkdtemp())
@@ -2326,26 +2337,111 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_PLAY_PAUSE))
         self.assertFalse(rc.paused)
 
-        worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
-        self.assertEqual(rc.rate, 2.0)
-        worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
-        self.assertEqual(rc.rate, 4.0)
-        worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
-        self.assertEqual(rc.rate, 2.0)
-        worker.dispatch_hotkey(fw.HOTKEY_SPEED_NORMAL)
-        self.assertEqual(rc.rate, 1.0)
-        # Speed buttons work while paused and leave VLC paused.
-        rc.paused = True
-        worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
-        self.assertEqual(rc.rate, 0.5)
-        self.assertTrue(rc.paused)
-        self.assertEqual(rc.speed_calls, ["faster", "faster", "slower", "normal", "slower"])
+        worker._cli_ports[worker.active_pid] = 43210
+        sent = []
+
+        def fake_cli(rate):
+            sent.append(round(rate, 2))
+            return True
+
+        with mock.patch.object(worker, "_set_cli_rate", side_effect=fake_cli):
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+            self.assertEqual(rc.rate, 1.05)
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+            self.assertEqual(rc.rate, 1.10)
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
+            self.assertEqual(rc.rate, 1.05)
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_NORMAL)
+            self.assertEqual(rc.rate, 1.0)
+            # Speed buttons work while paused, leave VLC paused, and do not
+            # use oldrc's faster/slower/normal 1.1x/0.9x commands.
+            rc.paused = True
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
+            self.assertEqual(rc.rate, 0.95)
+            self.assertTrue(rc.paused)
+        self.assertEqual(sent, [1.05, 1.10, 1.05, 1.0, 0.95])
+        self.assertEqual(rc.speed_calls, [])
 
         worker._refresh_bar()
         self.assertIsNotNone(hud.transport)
         self.assertTrue(hud.transport["paused"])
-        self.assertAlmostEqual(hud.transport["rate"], 0.5)
+        self.assertAlmostEqual(hud.transport["rate"], 0.95)
         self.assertIsNone(hud.transport["loop_seconds"])
+
+    def test_speed_steps_round_clamp_and_require_cli(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=20)
+        # Without a Lua CLI port the rate stays untouched and the bar says why.
+        worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+        self.assertEqual(rc.rate, 1.0)
+        self.assertIn("restart vlc", worker.message.lower())
+        # If VLC refuses the CLI command, the rate also stays untouched.
+        worker._cli_ports[worker.active_pid] = 43210
+        with mock.patch.object(worker, "_set_cli_rate", return_value=False):
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+        self.assertEqual(rc.rate, 1.0)
+        self.assertEqual(worker.message, "speed unchanged")
+        # Effective rate from an older non-0.05 step rounds to the nearest step.
+        sent = []
+
+        def fake_cli(rate):
+            sent.append(round(rate, 2))
+            return True
+
+        with mock.patch.object(worker, "_set_cli_rate", side_effect=fake_cli):
+            rc.rate = 1.1
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+            self.assertEqual(rc.rate, 1.15)
+            rc.rate = 0.25
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
+            self.assertEqual(rc.rate, 0.25)
+            rc.rate = 4.0
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+            self.assertEqual(rc.rate, 4.0)
+        self.assertEqual(sent, [1.15, 0.25, 4.0])
+        self.assertEqual(worker.snapshot()["version"], "2.8.0")
+
+    def test_cli_client_sets_exact_rate_and_probe_classifies_ports(self):
+        class FakeSocket:
+            def __init__(self, replies):
+                self.replies = list(replies)
+                self.sent = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+            def recv(self, _size):
+                return self.replies.pop(0) if self.replies else b""
+
+            def close(self):
+                pass
+
+        banner = (b"VLC media player 3.0.24 Vetinari\r\n"
+                  b"Command Line Interface initialized. Type `help' for help.\r\n> ")
+        cli_sock = FakeSocket([banner, b"> "])
+        with mock.patch.object(fw.socket, "create_connection", return_value=cli_sock):
+            self.assertTrue(fw.CliClient("127.0.0.1", 5555).set_rate(1.05))
+        self.assertEqual(cli_sock.sent, [b"rate 1.050\n"])
+        bad_sock = FakeSocket([banner, b"Error in rate\n> "])
+        with mock.patch.object(fw.socket, "create_connection", return_value=bad_sock):
+            self.assertFalse(fw.CliClient("127.0.0.1", 5555).set_rate(1.05))
+        probe_sock = FakeSocket([banner])
+        with mock.patch.object(fw.socket, "create_connection", return_value=probe_sock):
+            self.assertEqual(fw.probe_vlc_port(5555), "cli")
+        class QuietSocket(FakeSocket):
+            def recv(self, _size):
+                raise fw.socket.timeout()
+        with mock.patch.object(fw.socket, "create_connection", return_value=QuietSocket([])):
+            self.assertEqual(fw.probe_vlc_port(5555), "rc")
 
     def test_loop_buttons_toggle_last_n_seconds_until_clicked_again(self):
         tmp = Path(tempfile.mkdtemp())
@@ -2630,7 +2726,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.7.0")
+        self.assertEqual(desc.version, "2.8.0")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2655,8 +2751,11 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("VLC jumps to the new edge paused and the loop stays armed", g.FastClip.INSTRUCTIONS)
         self.assertIn("separate mouse-only bar pops up while you move the mouse", g.FastClip.INSTRUCTIONS)
         self.assertIn("hides about 2 seconds after the mouse stops", g.FastClip.INSTRUCTIONS)
-        self.assertIn("A small loop button sits under each of -10s, -5s, -3s and -1s", g.FastClip.INSTRUCTIONS)
-        self.assertIn("Click a loop button to repeat the last 10, 5, 3 or 1 seconds again and again until you click it again",
+        self.assertIn("Clicking any minus button reveals a small loop button directly underneath it",
+                      g.FastClip.INSTRUCTIONS)
+        self.assertIn("Click that loop button to repeat the last 10, 5, 3 or 1 seconds again and again until you click it again",
+                      g.FastClip.INSTRUCTIONS)
+        self.assertIn("Slower and Faster change the speed by exactly 0.05x per click",
                       g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
@@ -3189,77 +3288,144 @@ class HudStateTests(unittest.TestCase):
             hud._update_transport_activity(p4, 24.1)
             self.assertFalse(hud._transport_showing)
 
-            # Pop it up again and inspect/click every mouse control.
+            # Pop it up again; hovering on the transport bar keeps it visible
+            # even while the pointer is completely still.
             p5 = (p4[0] + 4, p4[1])
             hud._update_transport_activity(p5, 30.0)
             hud._root.update()
             self.assertTrue(hud._transport_showing)
+            tb = hud._window_bounds(hud._transport_overlay)
+            hover = (tb[0] + 10, tb[1] + 10)
+            hud._update_transport_activity(hover, 30.1)
+            hud._root.update()
+            self.assertTrue(hud._transport_showing)
+            hud._update_transport_activity(hover, 35.0)
+            self.assertTrue(hud._transport_showing)
+            hud._update_transport_activity(hover, 500.0)
+            self.assertTrue(hud._transport_showing)
+            # Moving out does not hide it at once; it hides only after the
+            # pointer stays outside and stops moving for the idle delay.
+            hud._update_transport_activity((1, 1), 501.0)
+            self.assertTrue(hud._transport_showing)
+            hud._update_transport_activity((1, 1), 502.9)
+            self.assertTrue(hud._transport_showing)
+            hud._update_transport_activity((1, 1), 503.1)
+            self.assertFalse(hud._transport_showing)
+            # Moving inside the VLC window again pops it back up.
+            p5 = (p5[0] + 2, p5[1])
+            hud._update_transport_activity(p5, 504.0)
+            hud._root.update()
+            self.assertTrue(hud._transport_showing)
 
-            def walk(widget):
+            def visible_buttons():
                 result = []
-                for child in widget.winfo_children():
-                    result.append(child)
-                    result.extend(walk(child))
+
+                def walk(widget):
+                    for child in widget.winfo_children():
+                        if not child.winfo_ismapped():
+                            continue
+                        try:
+                            if str(child.cget("cursor")) == "hand2":
+                                result.append(child)
+                        except Exception:
+                            pass
+                        walk(child)
+
+                walk(transport)
                 return result
 
-            children = walk(transport)
-            buttons = []
-            for widget in children:
-                try:
-                    cursor = str(widget.cget("cursor"))
-                except Exception:
-                    continue
-                if cursor == "hand2":
-                    buttons.append(widget)
-            self.assertEqual([w.cget("text") for w in buttons],
-                             ["-10s", "loop", "-5s", "loop", "-3s", "loop",
-                              "-1s", "loop", "Pause",
-                              "+1s", "+3s", "+5s", "+10s",
-                              "Slower", "Faster", "1x"])
-            # Each 'loop' button sits directly under its minus seek button.
-            for idx in range(4):
-                seek_btn = buttons[idx * 2]
-                loop_btn = buttons[idx * 2 + 1]
-                self.assertIs(loop_btn.master, seek_btn.master)
-                self.assertGreater(loop_btn.winfo_y(), seek_btn.winfo_y())
-            self.assertEqual(hud._rate_label.cget("text"), "1.00x")
-            for button in buttons:
+            def click(button):
                 button.event_generate("<Button-1>", x=2, y=2)
-            hud._root.update()
-            self.assertEqual(got, [
-                fw.HOTKEY_SEEK_M10, fw.HOTKEY_LOOP_M10,
-                fw.HOTKEY_SEEK_M5, fw.HOTKEY_LOOP_M5,
-                fw.HOTKEY_SEEK_M3, fw.HOTKEY_LOOP_M3,
-                fw.HOTKEY_SEEK_M1, fw.HOTKEY_LOOP_M1,
-                fw.HOTKEY_PLAY_PAUSE,
-                fw.HOTKEY_SEEK_P1, fw.HOTKEY_SEEK_P3, fw.HOTKEY_SEEK_P5,
-                fw.HOTKEY_SEEK_P10, fw.HOTKEY_SPEED_SLOWER,
-                fw.HOTKEY_SPEED_FASTER, fw.HOTKEY_SPEED_NORMAL,
-            ])
+                hud._root.update()
+
+            expected_texts = ["-10s", "-5s", "-3s", "-1s", "Pause",
+                              "+1s", "+3s", "+5s", "+10s",
+                              "Slower", "Faster", "1x"]
+            self.assertEqual([w.cget("text") for w in visible_buttons()],
+                             expected_texts)
+            self.assertEqual(hud._rate_label.cget("text"), "1.00x")
+
+            # Clicking -3s reveals only its own loop button directly beneath it.
+            by_text = {w.cget("text"): w for w in visible_buttons()}
+            seek3 = by_text["-3s"]
+            click(seek3)
+            self.assertEqual(got[-1], fw.HOTKEY_SEEK_M3)
+            shown = visible_buttons()
+            loop_texts = [w.cget("text") for w in shown
+                          if str(w.cget("text")).startswith("loop ")]
+            self.assertEqual(loop_texts, ["loop 3s"])
+            loop3 = next(w for w in shown if w.cget("text") == "loop 3s")
+            self.assertIs(loop3.master, seek3.master)
+            self.assertGreater(loop3.winfo_y(), seek3.winfo_y())
+            click(loop3)
+            self.assertEqual(got[-1], fw.HOTKEY_LOOP_M3)
+            self.assertEqual(loop3.cget("bg"), "#1e293b")
+
+            # Every minus seek reveals its matching 10/5/1 second loop button.
+            for seek_text, seek_id, loop_id, span in (
+                ("-10s", fw.HOTKEY_SEEK_M10, fw.HOTKEY_LOOP_M10, 10.0),
+                ("-5s", fw.HOTKEY_SEEK_M5, fw.HOTKEY_LOOP_M5, 5.0),
+                ("-1s", fw.HOTKEY_SEEK_M1, fw.HOTKEY_LOOP_M1, 1.0),
+            ):
+                by_text = {w.cget("text"): w for w in visible_buttons()}
+                click(by_text[seek_text])
+                shown = visible_buttons()
+                loop_label = f"loop {span:g}s"
+                loop_texts = [w.cget("text") for w in shown
+                              if str(w.cget("text")).startswith("loop ")]
+                self.assertEqual(loop_texts, [loop_label])
+                click(next(w for w in shown if w.cget("text") == loop_label))
+                self.assertEqual(got[-2:], [seek_id, loop_id])
+
+            # The remaining mouse controls emit the same IDs as their keys.
+            for text, ident in (
+                ("Pause", fw.HOTKEY_PLAY_PAUSE),
+                ("+1s", fw.HOTKEY_SEEK_P1), ("+3s", fw.HOTKEY_SEEK_P3),
+                ("+5s", fw.HOTKEY_SEEK_P5), ("+10s", fw.HOTKEY_SEEK_P10),
+                ("Slower", fw.HOTKEY_SPEED_SLOWER),
+                ("Faster", fw.HOTKEY_SPEED_FASTER),
+                ("1x", fw.HOTKEY_SPEED_NORMAL),
+            ):
+                button = next(w for w in visible_buttons()
+                              if w.cget("text") == text)
+                click(button)
+                self.assertEqual(got[-1], ident)
+
             play = hud._transport_buttons[fw.HOTKEY_PLAY_PAUSE]
-            loop3 = hud._transport_buttons[fw.HOTKEY_LOOP_M3]
+            loop1 = hud._transport_buttons[fw.HOTKEY_LOOP_M1]
             loop10 = hud._transport_buttons[fw.HOTKEY_LOOP_M10]
             self.assertEqual(play.cget("text"), "Pause")
-            self.assertEqual(loop3.cget("bg"), "#1e293b")
-            self.assertEqual(loop10.cget("bg"), "#1e293b")
-            hud.set_transport(paused=True, rate=1.5, loop_seconds=3.0)
+            self.assertEqual(loop1.cget("bg"), "#1e293b")
+            hud.set_transport(paused=True, rate=1.5, loop_seconds=1.0)
             hud._root.update()
             self.assertEqual(play.cget("text"), "Play")
             self.assertEqual(hud._rate_label.cget("text"), "1.50x")
-            self.assertEqual(loop3.cget("bg"), "#a855f7")
-            self.assertEqual(loop10.cget("bg"), "#1e293b")
+            self.assertEqual(loop1.cget("bg"), "#a855f7")
+            self.assertTrue(loop1.winfo_ismapped())
+            self.assertFalse(loop10.winfo_ismapped())
+
+            # Selecting another minus seek moves the lone loop button there.
+            by_text = {w.cget("text"): w for w in visible_buttons()}
+            click(by_text["-10s"])
             hud.set_transport(rate=1.0, loop_seconds=10.0)
             hud._root.update()
-            self.assertEqual(loop3.cget("bg"), "#1e293b")
             self.assertEqual(loop10.cget("bg"), "#a855f7")
+            self.assertTrue(loop10.winfo_ismapped())
+            self.assertFalse(loop1.winfo_ismapped())
+
+            # Turning the loop off keeps its button visible, just not lit.
             hud.set_transport(paused=False, loop_seconds=None)
             hud._root.update()
             self.assertEqual(play.cget("text"), "Pause")
-            self.assertEqual(loop3.cget("bg"), "#1e293b")
             self.assertEqual(loop10.cget("bg"), "#1e293b")
+            self.assertTrue(loop10.winfo_ismapped())
+            self.assertEqual(
+                [w.cget("text") for w in visible_buttons()
+                 if str(w.cget("text")).startswith("loop ")],
+                ["loop 10s"])
             # A toast hides the transport bar.
             p6 = (p5[0] + 4, p5[1])
-            hud._update_transport_activity(p6, 40.0)
+            hud._update_transport_activity(p6, 505.0)
             self.assertTrue(hud._transport_showing)
             hud.show("Saved clip 1", "#4ade80", sticky=False)
             self.assertFalse(hud._transport_showing)
