@@ -54,23 +54,24 @@ Saved clips are written beside the video in a `Clips` folder, named:
   video's full path (`%LOCALAPPDATA%\FastClip\clips-<hash>.tsv`), so opening a
   different video in VLC immediately reloads the list for that video and clears
   any loop, picker or selection from the previous one.
-- **A newly opened video stays silent until you click View > FastClip.**
-  Switching to another video hides the bar, releases the hotkeys and cancels
-  old messages. Click **View > FastClip** once for that video to show the bar
-  and turn the keys back on; its saved clips load at the same time (so a video
-  you clipped earlier gets its clip list back as soon as you open the panel on
-  it). Until then VLC keeps its normal keyboard behaviour.
-'- **Multiple VLC windows play side by side.** The installer leaves VLC multi-instance
+- **A video with saved clips starts automatically; a brand-new video stays silent.**
+  Switching to a video that already has saved clips shows its bar, loads its
+  clip list and enables keys right away. Switching to a video with no saved
+  clips hides the bar, releases the hotkeys and cancels old messages; click
+  **View > FastClip** once for that video to show the bar and enable keys.
+  Until then VLC keeps its normal keyboard behaviour.
+- **Multiple VLC windows play side by side.** The installer leaves VLC multi-instance
   enabled (`one-instance=0`, `one-instance-when-started-from-file=0`,
   `playlist-enqueue=1`), so opening another video from Explorer starts another
   VLC window instead of replacing the current one. Each VLC window gets its own
   local control port (`rc-host=127.0.0.1:0`), and FastClip follows the VLC window
   you are focused on. Every window has its own video, its own clip list, and its
   own playback: pressing B/C/N while a window is focused controls only that
-  window. Click **View > FastClip** once in each VLC window to start FastClip
-  there; switching to a window that was already started brings its bar and keys
-  back. Quit every VLC window once (Ctrl+Q) and reopen them after updating so
-  each window picks up its own port.
+  window. Videos with saved clips start automatically; click **View > FastClip**
+  once in a window that plays a video with no clips to start FastClip there.
+  Switching back to a started window brings its bar and keys back. Quit every
+  VLC window once (Ctrl+Q) and reopen them after updating so each window picks
+  up its own port.
 
 ## VLC panel
 

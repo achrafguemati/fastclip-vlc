@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -1721,7 +1721,14 @@ class FastClipWorker:
         self.clip_play_time = None
         self.clips_path = clips_file_path(self.data_dir, path)
         self.clips = load_clips(self.clips_path)
-        self.last_action = "Video: " + os.path.basename(path)
+        if self.clips and self.active_pid is not None:
+            # A video that already has saved clips starts automatically: show
+            # its bar and enable its keys without clicking View > FastClip.
+            self._activated.add((self.active_pid, path))
+            self.video_activated = True
+            self.last_action = "FastClip active: " + os.path.basename(path)
+        else:
+            self.last_action = "Video: " + os.path.basename(path)
         self.message = "Ready"
         hide_hud = getattr(self.hud, "hide", None)
         if hide_hud is not None:

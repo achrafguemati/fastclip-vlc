@@ -1399,11 +1399,9 @@ class WorkerTests(unittest.TestCase):
         worker.on_new_input(str(v1))
         self.assertEqual([c.number for c in worker.clips], [1, 2])
         worker.tick()
-        self.assertEqual(hud.last_bar["text"], "")
-        self.assertFalse(worker.video_activated)
-        activate_worker(worker, data, v1)
-        worker.tick()
-        self.assertIn("C clips (2)", hud.last_bar["text"])
+        # A video that already has saved clips starts automatically.
+        self.assertTrue(worker.video_activated)
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (2)")
 
         # Loop clip 2 on video 1, then VLC reports a new video (new input).
         worker.handle_picker_next()   # opens on newest (#2)
@@ -1414,7 +1412,7 @@ class WorkerTests(unittest.TestCase):
 
         worker.on_new_input(str(v2))
         self.assertFalse(worker.preview_active)
-        self.assertFalse(worker.video_activated)
+        self.assertTrue(worker.video_activated)
         self.assertEqual([c.number for c in worker.clips], [1])
         self.assertEqual((worker.clips[0].start, worker.clips[0].end), (100, 110))
         self.assertIsNone(worker.last_range)
@@ -1425,9 +1423,6 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.snapshot()["clips_file"],
                          str(fw.clips_file_path(data, str(v2))))
         self.assertGreaterEqual(hud.hidden, hidden_before + 1)
-        worker.tick()
-        self.assertEqual(hud.last_bar["text"], "")
-        activate_worker(worker, data, v2)
         worker.tick()
         self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (1)")
         self.assertNotIn("Clip 2", hud.last_bar["text"])
@@ -1503,21 +1498,18 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("C clips (1)", hud.last_bar["text"])
 
         # VLC switches to video 2 while the helper is idle; the periodic
-        # `status` poll must pick it up and load video 2's own clips, while
-        # hiding the bar until the panel is clicked for video 2.
+        # `status` poll must pick it up, load video 2's own clips, and show
+        # its bar automatically because it already has saved clips.
         rc.status_new_input = str(v2)
         worker._last_input_poll = 0.0
         worker.tick()
         self.assertGreaterEqual(rc.status_calls, 1)
         self.assertEqual(worker.video_path, str(v2))
-        self.assertFalse(worker.video_activated)
+        self.assertTrue(worker.video_activated)
         self.assertEqual([(c.number, c.start, c.end) for c in worker.clips],
                          [(1, 50, 60), (2, 70, 80)])
-        self.assertEqual(hud.last_bar["text"], "")
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (2)")
         self.assertEqual(worker.snapshot()["video"], str(v2))
-        activate_worker(worker, data, v2)
-        worker.tick()
-        self.assertIn("C clips (2)", hud.last_bar["text"])
 
     def test_save_job_finishing_after_video_switch_keeps_own_history_and_no_toast(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1664,22 +1656,17 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.active_pid, 0)
 
         # Focus moves to the second VLC window: its own video and clips load,
-        # the bar hides and its keys stay off until View > FastClip is clicked.
+        # and because it already has saved clips its bar starts automatically.
         worker.switch_vlc(2)
         self.assertEqual(worker.active_pid, 2)
         self.assertIs(worker.rc, rc2)
         self.assertEqual(worker.video_path, str(v2))
         self.assertEqual([c.number for c in worker.clips], [1])
         self.assertEqual(worker.clips[0].start, 100)
-        self.assertFalse(worker.video_activated)
-        worker._refresh_bar()
-        self.assertEqual(hud.last_bar["text"], "")
-        self.assertFalse(worker.dispatch_hotkey(fw.HOTKEY_A))
-
-        # Activate the second window: loop commands go only to rc2.
-        activate_worker(worker, data, v2, nonce="n2")
-        self.assertEqual(worker.active_pid, 2)
         self.assertTrue(worker.video_activated)
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (1)")
+        # Loop commands go only to rc2.
         worker.handle_picker_next()
         worker.handle_picker_next()
         self.assertTrue(worker.preview_active)
@@ -1885,7 +1872,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "1.8")
+        self.assertEqual(desc.version, "1.9")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -1898,7 +1885,7 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("press C again to loop the chosen clip", g.FastClip.INSTRUCTIONS)
         self.assertIn("A plays all saved clips full", g.FastClip.INSTRUCTIONS)
         self.assertIn("press N to jump to the next saved clip", g.FastClip.INSTRUCTIONS)
-        self.assertIn("Click View > FastClip once for each video to start", g.FastClip.INSTRUCTIONS)
+        self.assertIn("Videos that already have saved clips show the bar automatically", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")

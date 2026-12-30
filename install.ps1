@@ -118,4 +118,4 @@ if ($vlcWasRunning) {
 } else {
     Write-Host 'Open VLC, then use View > FastClip.'
 }
-Write-Host 'Click View > FastClip once per VLC window to show the bar and enable keys (each window controls only its own video). Keys while VLC is active: B = start, B again = end + loop, N = save / next clip, C = clips (C opens, Left/Right choose, C again loops, F full, A all), M = replay loop, V = stop / close.'
+Write-Host 'Videos with saved clips show the bar automatically; click View > FastClip once for a new video (each VLC window controls only its own video). Keys while VLC is active: B = start, B again = end + loop, N = save / next clip, C = clips (C opens, Left/Right choose, C again loops, F full, A all), M = replay loop, V = stop / close.'
