@@ -67,10 +67,10 @@ if (Test-Path $vlcrc) {
         $text += 'extraintf=rc' + $newline
     }
     if ($text -match '(?m)^rc-host=') {
-        $text = [regex]::Replace($text, '(?m)^rc-host=[^\r\n]*', 'rc-host=127.0.0.1:42121')
+        $text = [regex]::Replace($text, '(?m)^rc-host=[^\r\n]*', 'rc-host=127.0.0.1:0')
     } else {
         if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += $newline }
-        $text += 'rc-host=127.0.0.1:42121' + $newline
+        $text += 'rc-host=127.0.0.1:0' + $newline
     }
     if ($text -match '(?m)^rc-quiet=') {
         $text = [regex]::Replace($text, '(?m)^rc-quiet=[^\r\n]*', 'rc-quiet=1')
@@ -118,4 +118,4 @@ if ($vlcWasRunning) {
 } else {
     Write-Host 'Open VLC, then use View > FastClip.'
 }
-Write-Host 'Click View > FastClip once per video to show the bar and enable keys. Keys while VLC is active: B = start, B again = end + loop, N = save / next clip, C = clips (C opens, Left/Right choose, C again loops, F full, A all), M = replay loop, V = stop / close.'
+Write-Host 'Click View > FastClip once per VLC window to show the bar and enable keys (each window controls only its own video). Keys while VLC is active: B = start, B again = end + loop, N = save / next clip, C = clips (C opens, Left/Right choose, C again loops, F full, A all), M = replay loop, V = stop / close.'

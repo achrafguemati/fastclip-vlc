@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -340,6 +340,82 @@ def process_image_name(pid: int) -> str:
         return ""
     finally:
         kernel32.CloseHandle(handle)
+
+
+def same_path(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+class MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+AF_INET = 2
+TCP_TABLE_OWNER_PID_LISTENER = 3
+iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+iphlpapi.GetExtendedTcpTable.argtypes = [
+    ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
+    wintypes.ULONG, ctypes.c_int, wintypes.ULONG,
+]
+iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+
+
+def tcp_listening_ports() -> dict[int, list[int]]:
+    """Map owning PID -> listening TCP ports (IPv4)."""
+    size = wintypes.DWORD(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET,
+                                 TCP_TABLE_OWNER_PID_LISTENER, 0)
+    if size.value <= 0:
+        return {}
+    buf = ctypes.create_string_buffer(size.value)
+    ret = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET,
+                                       TCP_TABLE_OWNER_PID_LISTENER, 0)
+    if ret != 0:
+        return {}
+    raw = buf.raw
+    if len(raw) < 4:
+        return {}
+    count = wintypes.DWORD.from_buffer_copy(raw[:4]).value
+    row_size = ctypes.sizeof(MIB_TCPROW_OWNER_PID)
+    result: dict[int, list[int]] = {}
+    for index in range(count):
+        offset = 4 + index * row_size
+        if offset + row_size > len(raw):
+            break
+        row = MIB_TCPROW_OWNER_PID.from_buffer_copy(raw[offset:offset + row_size])
+        port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+        if port:
+            result.setdefault(int(row.dwOwningPid), []).append(port)
+    return result
+
+
+def discover_vlc_ports() -> dict[int, int]:
+    """Return {vlc.exe pid: RC listening port} for every controllable VLC."""
+    try:
+        listeners = tcp_listening_ports()
+    except Exception:
+        logger.debug("TCP listener discovery failed", exc_info=True)
+        return {}
+    result: dict[int, int] = {}
+    for pid, ports in listeners.items():
+        if pid <= 4 or not ports:
+            continue
+        try:
+            if process_image_name(pid).lower() != "vlc.exe":
+                continue
+        except Exception:
+            continue
+        result[pid] = ports[0]
+    return result
 
 
 class HotkeyListener(threading.Thread):
@@ -1004,14 +1080,22 @@ def save_clips(path: Path | None, entries: list[ClipEntry]) -> None:
 
 class FastClipWorker:
     def __init__(self, data_dir: Path, settings: dict, rc: RcClient,
-                 hud: Hud, on_state=None, on_finished=None):
+                 hud: Hud, on_state=None, on_finished=None,
+                 active_pid: int = 0, discover_fn=None):
         self.data_dir = data_dir
         self.settings = settings
         self.rc = rc
         self.hud = hud
         self.on_state = on_state
         self.on_finished = on_finished
-        self.rc.on_new_input = self.on_new_input
+        self.active_pid: int | None = active_pid
+        self._clients: dict[int, RcClient] = {}
+        self._client_paths: dict[int, str] = {}
+        self._activated: set[tuple[int, str]] = set()
+        self.discover_fn = discover_fn
+        self._multi_instance = discover_fn is not None
+        self._last_instance_scan = 0.0
+        self._register_client(active_pid, rc)
 
         self.video_path: str | None = None
         self.video_activated: bool = False
@@ -1051,6 +1135,166 @@ class FastClipWorker:
             self._request_file.unlink()
         except OSError:
             pass
+
+    # -- multiple VLC windows -------------------------------------------
+    def _register_client(self, pid: int, rc: RcClient) -> None:
+        self._clients[pid] = rc
+        rc.on_new_input = lambda path, pid=pid: self._on_client_input(pid, path)
+
+    def _on_client_input(self, pid: int, path: str) -> None:
+        self._client_paths[pid] = path
+        if pid != self.active_pid:
+            return
+        self._activated = {pair for pair in self._activated if pair[0] != pid}
+        self.on_new_input(path)
+
+    def drop_client(self, pid: int) -> None:
+        client = self._clients.pop(pid, None)
+        self._client_paths.pop(pid, None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        if pid == self.active_pid:
+            self.active_pid = None
+            self.rc = None
+
+    def _clear_video(self) -> None:
+        self.video_path = None
+        self.video_activated = False
+        self.a = None
+        self.last_range = None
+        self.last_saved = False
+        self.last_clip_number = None
+        self.last_file = None
+        self.preview_active = False
+        self.preview_guard_until = 0.0
+        self.picker_open = False
+        self.clip_play_mode = ""
+        self.clip_play_entries = []
+        self.clip_play_index = 0
+        self.clip_play_guard_until = 0.0
+        self.clip_play_time = None
+        self.clips = []
+        self.clips_path = None
+        self.last_action = "Waiting for a video"
+        self.message = "Ready"
+        hide_hud = getattr(self.hud, "hide", None)
+        if hide_hud is not None:
+            hide_hud()
+        self.save_state()
+
+    def switch_vlc(self, pid: int, path: str | None = None) -> bool:
+        """Make one VLC window the target of FastClip commands."""
+        if pid not in self._clients:
+            return False
+        if pid == self.active_pid and path is None:
+            return False
+        if pid != self.active_pid:
+            # Stop playback state on the old window without sending commands
+            # to the new one.
+            self.preview_active = False
+            self.preview_guard_until = 0.0
+            self._stop_clip_play(quiet=True)
+            self.picker_open = False
+            self.active_pid = pid
+            self.rc = self._clients[pid]
+        if path is None:
+            path = self._client_paths.get(pid)
+        if not path:
+            path = uri_to_path(getattr(self.rc, "last_uri", "") or "")
+        if path:
+            self._client_paths[pid] = path
+            if path != self.video_path:
+                self.on_new_input(path)
+                self.video_activated = (pid, path) in self._activated
+                if self.video_activated:
+                    self.last_action = "FastClip active: " + os.path.basename(path)
+                    self.message = "Ready"
+                self.save_state()
+            else:
+                active = (pid, path) in self._activated
+                if active != self.video_activated:
+                    self.video_activated = active
+                    self.save_state()
+        elif self.video_path:
+            self._clear_video()
+        self._refresh_bar()
+        return True
+
+    def sync_vlc_instances(self) -> None:
+        """Discover every VLC window's own RC port and follow the focused one."""
+        if not self.discover_fn:
+            return
+        try:
+            ports = dict(self.discover_fn() or {})
+        except Exception:
+            logger.debug("VLC instance discovery failed", exc_info=True)
+            return
+        if 0 in self._clients and any(pid != 0 for pid in ports):
+            self.drop_client(0)
+        for pid in list(self._clients):
+            if pid not in ports:
+                logger.info("VLC instance closed: pid=%s", pid)
+                self.drop_client(pid)
+        for pid, port in ports.items():
+            if pid in self._clients:
+                continue
+            client = RcClient(RC_HOST, int(port), timeout=0.4)
+            if not client.connect(attempts=1):
+                continue
+            self._register_client(pid, client)
+            try:
+                client.status()
+            except RcError:
+                logger.debug("initial status failed for pid=%s", pid, exc_info=True)
+            path = uri_to_path(client.last_uri or "")
+            if path:
+                self._client_paths[pid] = path
+            logger.info("VLC instance pid=%s rc=%s video=%s", pid, port, path or "")
+        if not self._clients:
+            return
+        try:
+            _hwnd, fg_pid, fg_name = foreground_window_info()
+        except Exception:
+            fg_pid, fg_name = 0, ""
+        if fg_name.lower() == "vlc.exe" and fg_pid in self._clients:
+            desired = fg_pid
+        elif self.active_pid in self._clients:
+            desired = self.active_pid
+        else:
+            desired = sorted(self._clients)[0]
+        if desired != self.active_pid or self.rc is None:
+            self.switch_vlc(desired)
+
+    def hotkeys_enabled(self) -> bool:
+        """Hotkeys only work when the focused VLC window is our active one."""
+        if not self.video_activated:
+            return False
+        if self.discover_fn is None:
+            return True
+        if self.active_pid is None:
+            return False
+        if self.active_pid == 0:
+            return True
+        try:
+            _hwnd, fg_pid, fg_name = foreground_window_info()
+        except Exception:
+            return True
+        return fg_name.lower() == "vlc.exe" and fg_pid == self.active_pid
+
+    def pump_clients(self) -> bool:
+        """Drain every VLC RC connection; return False when none is left."""
+        for pid, client in list(self._clients.items()):
+            try:
+                client.pump(0.0)
+            except RcError as exc:
+                logger.info("RC connection closed (pid=%s): %s", pid, exc)
+                self.drop_client(pid)
+        if self.active_pid is None and self._clients:
+            self.switch_vlc(sorted(self._clients)[0])
+        return bool(self._clients)
 
     # -- state ----------------------------------------------------------
     def _range_saving(self, rng: tuple[int, int] | None) -> ClipJob | None:
@@ -1238,6 +1482,13 @@ class FastClipWorker:
         """Always-on bar: current state plus only the keys that work right now."""
         if not self.video_path or not self.video_activated:
             return ("", "#4ade80")
+        if self.discover_fn is not None:
+            try:
+                _hwnd, fg_pid, fg_name = foreground_window_info()
+                if fg_name.lower() == "vlc.exe" and fg_pid not in self._clients:
+                    return ("", "#4ade80")
+            except Exception:
+                pass
         if self.preview_active and self.last_range:
             return self._loop_hud()
         if self.clip_play_mode and self.clip_play_entries:
@@ -1451,6 +1702,8 @@ class FastClipWorker:
         if path == self.video_path:
             return
         self.video_path = path
+        if self.active_pid is not None:
+            self._client_paths[self.active_pid] = path
         self.video_activated = False
         self._video_changed_at = time.time()
         self.a = None
@@ -1490,6 +1743,8 @@ class FastClipWorker:
         info = read_video_hint_info(self.data_dir)
         if not info:
             return
+        if self._multi_instance and self.video_path:
+            return
         path, updated = info
         if self.video_path:
             if path == self.video_path:
@@ -1498,6 +1753,26 @@ class FastClipWorker:
                 return
         logger.info("video from panel hint: %s", path)
         self.on_new_input(path)
+
+    def _resolve_activation_pid(self, path: str) -> int | None:
+        """Which VLC window did the panel click come from?"""
+        try:
+            _hwnd, fg_pid, fg_name = foreground_window_info()
+        except Exception:
+            fg_pid, fg_name = 0, ""
+        fg_is_vlc = fg_name.lower() == "vlc.exe" and fg_pid in self._clients
+        if fg_is_vlc:
+            known = self._client_paths.get(fg_pid)
+            if not known or same_path(known, path):
+                return fg_pid
+        for pid, known in self._client_paths.items():
+            if pid in self._clients and same_path(known, path):
+                return pid
+        if fg_is_vlc:
+            return fg_pid
+        if self.active_pid in self._clients:
+            return self.active_pid
+        return next(iter(self._clients), None)
 
     def apply_activation_hint(self) -> None:
         """Start FastClip for the video the panel was clicked on.
@@ -1516,13 +1791,18 @@ class FastClipWorker:
         if updated < self._started_at - 5:
             # Left over from an earlier helper run: never activate by itself.
             return
-        if path != self.video_path:
+        pid = self._resolve_activation_pid(path)
+        if pid is not None and pid in self._clients:
+            self.switch_vlc(pid, path)
+        elif path != self.video_path:
             logger.info("video from panel activation: %s", path)
             self.on_new_input(path)
+        if pid is not None:
+            self._activated.add((pid, path))
         self.video_activated = True
         self.last_action = "FastClip active: " + os.path.basename(path)
         self.message = "Ready"
-        logger.info("panel activation: %s", path)
+        logger.info("panel activation: pid=%s %s", pid, path)
         self.save_state()
 
     def _require_video(self) -> bool:
@@ -1926,6 +2206,8 @@ class FastClipWorker:
     def handle_panel_request(self, action: str, number: int) -> None:
         if not self._require_video():
             return
+        if self.active_pid is not None and self.video_path:
+            self._activated.add((self.active_pid, self.video_path))
         self.video_activated = True
         self._close_picker(quiet=True)
         self._stop_clip_play(quiet=True)
@@ -2030,6 +2312,12 @@ class FastClipWorker:
     def tick(self) -> None:
         now = time.monotonic()
         self.check_jobs()
+        if self.discover_fn is not None and now - self._last_instance_scan >= 0.2:
+            self._last_instance_scan = now
+            self.sync_vlc_instances()
+        if self.rc is None:
+            self.hud.tick()
+            return
         if now - self._last_activate_check >= 0.1:
             self._last_activate_check = now
             self.apply_activation_hint()
@@ -2121,13 +2409,39 @@ def write_quit_state(data_dir: Path, status: str, message: str) -> None:
     snapshot = {
         "status": status, "pid": os.getpid(), "last_action": message, "message": message,
         "last_result": message, "updated": now, "version": VERSION,
-        "video": "", "phase": "idle", "a": "", "a_text": "", "last_start": "", "last_end": "",
+        "video": "", "activated": "0", "phase": "idle", "a": "", "a_text": "", "last_start": "", "last_end": "",
         "last_clip": "", "last_saved": "0", "last_file": "", "saving": "", "output_dir": "",
         "clips_file": "", "preview": "0", "picker": "0", "picker_clip": "",
         "play_mode": "", "play_clip": "", "play_total": "", "play_pos": "",
     }
     lines = [f"{key}={sanitise_value(value)}" for key, value in snapshot.items()]
     write_text_atomic(data_dir / "state.ini", "\n".join(lines) + "\n")
+
+
+def connect_initial_vlc(settings: dict) -> tuple[int | None, RcClient | None]:
+    """Find a VLC window with its own RC port and connect to it."""
+    attempts = 20
+    for attempt in range(attempts):
+        try:
+            ports = discover_vlc_ports()
+        except Exception:
+            ports = {}
+        if ports:
+            try:
+                _hwnd, fg_pid, fg_name = foreground_window_info()
+            except Exception:
+                fg_pid, fg_name = 0, ""
+            pid = fg_pid if fg_name.lower() == "vlc.exe" and fg_pid in ports else sorted(ports)[0]
+            rc = RcClient(RC_HOST, int(ports[pid]))
+            if rc.connect(attempts=1):
+                return pid, rc
+        elif attempt >= 2:
+            # Fallback for VLCs started with the old fixed rc-host setting.
+            rc = RcClient(RC_HOST, int(settings["port"]))
+            if rc.connect(attempts=1):
+                return 0, rc
+        time.sleep(0.25)
+    return None, None
 
 
 def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
@@ -2138,8 +2452,8 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
     except OSError:
         pass
 
-    rc = RcClient(RC_HOST, int(settings["port"]))
-    if not rc.connect(attempts=20, delay=0.25):
+    initial_pid, rc = connect_initial_vlc(settings)
+    if rc is None:
         msg = f"VLC remote control is not reachable on {RC_HOST}:{settings['port']}. Restart VLC."
         logger.error(msg)
         write_quit_state(data_dir, "error", msg)
@@ -2162,12 +2476,18 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
                     pass
         worker.jobs.clear()
         hotkeys.stop()
-        rc.close()
+        for client in list(getattr(worker, "_clients", {}).values()):
+            try:
+                client.close()
+            except Exception:
+                pass
         hud.close()
         logger.info("helper exiting: %s", message)
         write_quit_state(data_dir, status, message)
 
-    worker = FastClipWorker(data_dir, settings, rc, hud, on_finished=finish)
+    worker = FastClipWorker(data_dir, settings, rc, hud, on_finished=finish,
+                            active_pid=initial_pid if initial_pid is not None else 0,
+                            discover_fn=discover_vlc_ports)
     # Probe VLC once so a video already playing is picked up immediately.
     # VLC's `status` command echoes the current `new input: file:///...` line.
     try:
@@ -2177,10 +2497,13 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
             rc.get_title()
     except RcError:
         logger.debug("initial probe did not return a position", exc_info=True)
+    initial_path = uri_to_path(rc.last_uri or "")
+    if initial_path and worker.active_pid is not None:
+        worker._client_paths[worker.active_pid] = initial_path
 
     events: "queue.Queue[int]" = queue.Queue()
     hotkeys = HotkeyListener(events, picker_state=lambda: worker.picker_open,
-                             active_state=lambda: worker.video_activated)
+                             active_state=lambda: worker.hotkeys_enabled())
     hotkeys.start()
     worker.status = "running"
     worker.last_action = "Keyboard clipping ready"
@@ -2205,12 +2528,8 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
                 except queue.Empty:
                     break
                 worker.dispatch_hotkey(ident)
-            # Drain status changes from VLC.
-            try:
-                rc.pump(0.0)
-                last_rc_ok = time.monotonic()
-            except RcError as exc:
-                logger.info("RC connection closed: %s", exc)
+            # Drain status changes from every VLC window we control.
+            if not worker.pump_clients():
                 finish("stopped", "VLC closed")
                 return 0
             worker.tick()

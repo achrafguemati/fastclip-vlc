@@ -1642,6 +1642,110 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(worker.video_activated)
         self.assertIn("Ready  |  B start / end = loop  |  C clips", hud.last_bar["text"])
 
+    def test_multi_vlc_switching_and_activation_route_to_the_right_window(self):
+        tmp = Path(tempfile.mkdtemp())
+        v1 = tmp / "one.mp4"
+        v2 = tmp / "two.mp4"
+        v3 = tmp / "three.mp4"
+        worker, rc1, hud, data = make_worker(tmp)
+        rc2 = FakeRc(now=50)
+        worker._register_client(2, rc2)
+        fw.save_clips(fw.clips_file_path(data, str(v1)), [
+            fw.ClipEntry(1, 10, 20, str(tmp / "Clips" / "one - clip 1.mp4")),
+        ])
+        fw.save_clips(fw.clips_file_path(data, str(v2)), [
+            fw.ClipEntry(1, 100, 110, str(tmp / "Clips" / "two - clip 1.mp4")),
+        ])
+        worker._client_paths[0] = str(v1)
+        worker._client_paths[2] = str(v2)
+        worker.on_new_input(str(v1))
+        activate_worker(worker, data, v1, nonce="n1")
+        self.assertTrue(worker.video_activated)
+        self.assertEqual(worker.active_pid, 0)
+
+        # Focus moves to the second VLC window: its own video and clips load,
+        # the bar hides and its keys stay off until View > FastClip is clicked.
+        worker.switch_vlc(2)
+        self.assertEqual(worker.active_pid, 2)
+        self.assertIs(worker.rc, rc2)
+        self.assertEqual(worker.video_path, str(v2))
+        self.assertEqual([c.number for c in worker.clips], [1])
+        self.assertEqual(worker.clips[0].start, 100)
+        self.assertFalse(worker.video_activated)
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"], "")
+        self.assertFalse(worker.dispatch_hotkey(fw.HOTKEY_A))
+
+        # Activate the second window: loop commands go only to rc2.
+        activate_worker(worker, data, v2, nonce="n2")
+        self.assertEqual(worker.active_pid, 2)
+        self.assertTrue(worker.video_activated)
+        worker.handle_picker_next()
+        worker.handle_picker_next()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(rc2.seeks, [100])
+        self.assertEqual(rc1.seeks, [])
+
+        # Back to the first window: it was already activated, so bar and keys
+        # come back, and commands go only to rc1.
+        worker.switch_vlc(0)
+        self.assertEqual(worker.active_pid, 0)
+        self.assertIs(worker.rc, rc1)
+        self.assertEqual(worker.video_path, str(v1))
+        self.assertTrue(worker.video_activated)
+        self.assertFalse(worker.preview_active)
+        worker.handle_picker_next()
+        worker.handle_picker_next()
+        self.assertEqual(rc1.seeks, [10])
+        self.assertEqual(rc2.seeks, [100])
+
+        # Clicking View > FastClip in window 1 while window 2 is active must
+        # target window 1, not the previously active VLC.
+        worker.switch_vlc(2)
+        activate_worker(worker, data, v1, nonce="n3")
+        self.assertEqual(worker.active_pid, 0)
+        self.assertIs(worker.rc, rc1)
+        self.assertEqual(worker.video_path, str(v1))
+        self.assertTrue(worker.video_activated)
+
+        # A new input on the active VLC clears its activation and hides it.
+        worker._on_client_input(0, str(v3))
+        self.assertEqual(worker.video_path, str(v3))
+        self.assertFalse(worker.video_activated)
+        # A new input on an inactive VLC only records its path.
+        worker.switch_vlc(2)
+        worker._on_client_input(0, str(v1))
+        self.assertEqual(worker.video_path, str(v2))
+        self.assertEqual(worker.active_pid, 2)
+
+    def test_discover_vlc_ports_maps_only_vlc_listeners(self):
+        listeners = {10: [42121, 999], 20: [52746], 30: [80], 4: [123]}
+        names = {10: "vlc.exe", 20: "VLC.EXE", 30: "chrome.exe", 4: "System"}
+        with mock.patch.object(fw, "tcp_listening_ports", return_value=listeners), \
+             mock.patch.object(fw, "process_image_name", side_effect=lambda pid: names.get(pid, "")):
+            self.assertEqual(fw.discover_vlc_ports(), {10: 42121, 20: 52746})
+
+    def test_activation_prefers_matching_video_over_other_foreground_vlc(self):
+        tmp = Path(tempfile.mkdtemp())
+        v1 = tmp / "one.mp4"
+        v2 = tmp / "two.mp4"
+        worker, rc1, hud, data = make_worker(tmp)
+        rc2 = FakeRc(now=50)
+        worker._register_client(2, rc2)
+        worker._client_paths[0] = str(v1)
+        worker._client_paths[2] = str(v2)
+        worker.active_pid = 2
+        worker.rc = rc2
+        worker.video_path = str(v2)
+        # Foreground says VLC pid 2, but the panel activation is for video 1
+        # which is playing in pid 0: route to pid 0.
+        with mock.patch.object(fw, "foreground_window_info", return_value=(1, 2, "vlc.exe")):
+            activate_worker(worker, data, v1, nonce="fg-test")
+        self.assertEqual(worker.active_pid, 0)
+        self.assertIs(worker.rc, rc1)
+        self.assertEqual(worker.video_path, str(v1))
+        self.assertTrue(worker.video_activated)
+
     def test_stop_flag_and_quit_state_files(self):
         tmp = Path(tempfile.mkdtemp())
         fw.write_quit_state(tmp, "stopped", "Stopped from the VLC panel")
@@ -1781,7 +1885,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "1.7")
+        self.assertEqual(desc.version, "1.8")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
