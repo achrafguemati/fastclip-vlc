@@ -581,7 +581,7 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(worker.last_saved)
         self.assertEqual(rc.seeks, [10])
         self.assertTrue(hud.shows[-1]["sticky"])
-        self.assertIn("Loop  [±S] 00:10.00 - 00:25.00 [±E]", hud.shows[-1]["text"])
+        self.assertIn("Loop  [±S] 00:10 - 00:25 [±E]", hud.shows[-1]["text"])
         self.assertIn("N save", hud.shows[-1]["text"])
         self.assertEqual(worker.snapshot()["phase"], "looping")
         self.assertEqual(worker.snapshot()["last_saved"], "0")
@@ -749,7 +749,7 @@ class WorkerTests(unittest.TestCase):
         worker.handle_toggle_preview()
         self.assertTrue(worker.preview_active)
         self.assertEqual(rc.seeks, [10, 10])
-        self.assertIn("Loop  [±S] 00:10.00 - 00:20.00 [±E]", hud.shows[-1]["text"])
+        self.assertIn("Loop  [±S] 00:10 - 00:20 [±E]", hud.shows[-1]["text"])
         self.assertTrue(hud.shows[-1]["sticky"])
 
         # While a new start is pending, M explains what to do instead.
@@ -1883,7 +1883,7 @@ class WorkerTests(unittest.TestCase):
         worker._duration_s = duration
         return worker, rc, hud, data, video
 
-    def test_loop_edge_steppers_move_001_and_jump_paused(self):
+    def test_loop_edge_steppers_move_one_second_and_jump_paused(self):
         tmp = Path(tempfile.mkdtemp())
         worker, rc, hud, data, video = self._loop_worker(tmp)
         self._mark(worker, rc, 10, 25)
@@ -1892,43 +1892,43 @@ class WorkerTests(unittest.TestCase):
         worker.preview_guard_until = 0
         worker._last_preview_poll = 0
         worker.tick()
-        self.assertIn("Loop  [±S] 00:10.00 - 00:25.00 [±E]", hud.last_bar["text"])
+        self.assertIn("Loop  [±S] 00:10 - 00:25 [±E]", hud.last_bar["text"])
         self.assertEqual((hud.last_bar["text"].count("[±S]"), hud.last_bar["text"].count("[±E]")), (1, 1))
 
-        # Click + on the start: jumps to 10.01s paused, loop stays armed.
+        # Click + on the start: jumps to 11s paused, loop stays armed.
         rc.paused = False
         self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_START_PLUS))
-        self.assertEqual(rc.seek_percent_calls, [10.01])
-        self.assertEqual(worker.last_range, (10.01, 25))
+        self.assertEqual(rc.seek_percent_calls, [11.0])
+        self.assertEqual(worker.last_range, (11, 25))
         self.assertTrue(rc.paused)
         self.assertTrue(worker.preview_active)
         self.assertFalse(worker.last_saved)
         self.assertEqual(worker.message, "paused")
-        self.assertEqual(worker.snapshot()["last_action"], "Loop 00:10.01 - 00:25.00")
+        self.assertEqual(worker.snapshot()["last_action"], "Loop 00:11 - 00:25")
         worker.tick()
-        self.assertIn("Loop  [±S] 00:10.01 - 00:25.00 [±E]", hud.last_bar["text"])
+        self.assertIn("Loop  [±S] 00:11 - 00:25 [±E]", hud.last_bar["text"])
 
-        # Click - on the start: back to exactly 10.00 (whole seconds collapse to int).
+        # Click - on the start: back to 10s.
         self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_START_MINUS))
-        self.assertEqual(rc.seek_percent_calls, [10.01, 10.0])
+        self.assertEqual(rc.seek_percent_calls, [11.0, 10.0])
         self.assertEqual(worker.last_range, (10, 25))
         self.assertTrue(rc.paused)
         self.assertTrue(worker.preview_active)
 
-        # Click + on the end: 25.01, jumps to the end edge paused.
+        # Click + on the end: 26s, jumps to the end edge paused.
         self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_END_PLUS))
-        self.assertEqual(rc.seek_percent_calls, [10.01, 10.0, 25.01])
-        self.assertEqual(worker.last_range, (10, 25.01))
+        self.assertEqual(rc.seek_percent_calls, [11.0, 10.0, 26.0])
+        self.assertEqual(worker.last_range, (10, 26))
         self.assertTrue(rc.paused)
         self.assertTrue(worker.preview_active)
-        self.assertEqual(worker.snapshot()["last_action"], "Loop 00:10.00 - 00:25.01")
+        self.assertEqual(worker.snapshot()["last_action"], "Loop 00:10 - 00:26")
 
-        # Click - on the end: back to 25.00.
+        # Click - on the end: back to 25s.
         self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_END_MINUS))
-        self.assertEqual(rc.seek_percent_calls, [10.01, 10.0, 25.01, 25.0])
+        self.assertEqual(rc.seek_percent_calls, [11.0, 10.0, 26.0, 25.0])
         self.assertEqual(worker.last_range, (10, 25))
         worker.tick()
-        self.assertIn("Loop  [±S] 00:10.00 - 00:25.00 [±E]", hud.last_bar["text"])
+        self.assertIn("Loop  [±S] 00:10 - 00:25 [±E]", hud.last_bar["text"])
 
         # Outside an unsaved loop the stepper actions do nothing.
         worker.preview_active = False
@@ -1943,28 +1943,28 @@ class WorkerTests(unittest.TestCase):
         rc.paused = False
         calls = len(rc.seek_percent_calls)
         shows = len(hud.shows)
-        # Start cannot go below 00:00.00.
+        # Start cannot go below 00:00.
         worker.dispatch_hotkey(fw.HOTKEY_START_MINUS)
         self.assertEqual(len(rc.seek_percent_calls), calls)
         self.assertEqual(worker.last_range, (0, 25))
         self.assertFalse(rc.paused, "an invalid click must not pause or move VLC")
         self.assertEqual(hud.shows[-1]["color"], "#f87171")
         self.assertEqual(hud.shows[-1]["duration"], 0.35)
-        self.assertIn("00:00.00 - 00:25.00", hud.shows[-1]["text"])
+        self.assertIn("00:00 - 00:25", hud.shows[-1]["text"])
         self.assertEqual(len(hud.shows), shows + 1)
 
         # Start cannot reach or pass the end.
-        worker.last_range = (24.99, 25)
+        worker.last_range = (24, 25)
         worker.dispatch_hotkey(fw.HOTKEY_START_PLUS)
         self.assertEqual(len(rc.seek_percent_calls), calls)
-        self.assertEqual(worker.last_range, (24.99, 25))
+        self.assertEqual(worker.last_range, (24, 25))
         self.assertEqual(hud.shows[-1]["color"], "#f87171")
 
         # End cannot reach or pass the start.
-        worker.last_range = (10, 10.01)
+        worker.last_range = (10, 11)
         worker.dispatch_hotkey(fw.HOTKEY_END_MINUS)
         self.assertEqual(len(rc.seek_percent_calls), calls)
-        self.assertEqual(worker.last_range, (10, 10.01))
+        self.assertEqual(worker.last_range, (10, 11))
         self.assertEqual(hud.shows[-1]["color"], "#f87171")
 
         # End cannot go past the video duration.
@@ -2024,20 +2024,20 @@ class WorkerTests(unittest.TestCase):
         worker.tick()
         self.assertEqual(rc.seek_percent_calls, [10.01])
 
-    def test_fractional_nudged_range_saves_exact_hundredths(self):
+    def test_nudged_range_saves_the_exact_seconds(self):
         tmp = Path(tempfile.mkdtemp())
         worker, rc, hud, data, video = self._loop_worker(tmp)
         self._mark(worker, rc, 10, 25)
         rc.paused = False
         worker.dispatch_hotkey(fw.HOTKEY_START_PLUS)
         worker.dispatch_hotkey(fw.HOTKEY_END_PLUS)
-        self.assertEqual(worker.last_range, (10.01, 25.01))
+        self.assertEqual(worker.last_range, (11, 26))
         self._save(worker)
         self.assertEqual(len(worker.jobs), 1)
         job = worker.jobs[0]
-        self.assertEqual((job.start, job.end), (10.01, 25.01))
-        self.assertEqual(job.cmd[job.cmd.index("-ss") + 1], "10.01")
-        self.assertEqual(job.cmd[job.cmd.index("-to") + 1], "25.01")
+        self.assertEqual((job.start, job.end), (11, 26))
+        self.assertEqual(job.cmd[job.cmd.index("-ss") + 1], "11")
+        self.assertEqual(job.cmd[job.cmd.index("-to") + 1], "26")
         self.assertEqual(job.cmd[-1], str(video.parent / "Clips" / "video - clip 1.mp4"))
         rc.now = 12
         worker.preview_guard_until = 0
@@ -2045,15 +2045,15 @@ class WorkerTests(unittest.TestCase):
         worker.tick()
         self.assertTrue(worker.last_saved)
         self.assertEqual(len(worker.clips), 1)
-        self.assertEqual((worker.clips[0].start, worker.clips[0].end), (10.01, 25.01))
+        self.assertEqual((worker.clips[0].start, worker.clips[0].end), (11, 26))
         tsv_path = fw.clips_file_path(data, str(video))
         tsv = tsv_path.read_text(encoding="utf-8")
-        self.assertIn("1\t10.01\t25.01\t", tsv)
+        self.assertIn("1\t11\t26\t", tsv)
         loaded = fw.load_clips(tsv_path)
-        self.assertEqual((loaded[0].start, loaded[0].end), (10.01, 25.01))
-        # The picker list still shows whole seconds for saved clips.
+        self.assertEqual((loaded[0].start, loaded[0].end), (11, 26))
+        # The picker list shows the saved whole-second times.
         worker.handle_picker_next()
-        self.assertIn("00:10 - 00:25", hud.shows[-1]["text"])
+        self.assertIn("00:11 - 00:26", hud.shows[-1]["text"])
 
     def test_clip_detection_bar_appears_inside_saved_clip_and_resets_after(self):
         tmp = Path(tempfile.mkdtemp())
@@ -2361,7 +2361,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.4")
+        self.assertEqual(desc.version, "2.5")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2382,7 +2382,7 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("B start / end", g.FastClip.INSTRUCTIONS)
         self.assertIn("Press E (VLC's own next frame) or A (previous frame)", g.FastClip.INSTRUCTIONS)
         self.assertIn("frame stepping is never shown on the bar", g.FastClip.INSTRUCTIONS)
-        self.assertIn("move that edge by 0.01 seconds", g.FastClip.INSTRUCTIONS)
+        self.assertIn("move that edge by 1 second", g.FastClip.INSTRUCTIONS)
         self.assertIn("VLC jumps to the new edge paused and the loop stays armed", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
@@ -2814,7 +2814,7 @@ class HudStateTests(unittest.TestCase):
         try:
             got = []
             hud.on_action = got.append
-            hud._paint("Loop  [±S] 16:45.00 - 17:12.00 [±E]  |  N save  |  V cancel  |  B new start",
+            hud._paint("Loop  [±S] 16:45 - 17:12 [±E]  |  N save  |  V cancel  |  B new start",
                        "#c084fc", (100, 100, 900, 600))
             hud._root.update()
 
@@ -2835,6 +2835,12 @@ class HudStateTests(unittest.TestCase):
                              ["+", "−"])
             self.assertEqual([c.cget("text") for c in frames[1].winfo_children()],
                              ["+", "−"])
+            # Horizontal pairs: both buttons sit side by side on one row.
+            for frame in frames:
+                for button in frame.winfo_children():
+                    self.assertEqual(str(button.pack_info().get("side")), "left")
+            row_height = hud._frame.winfo_reqheight()
+            self.assertLess(row_height, 64, "stepper bar should stay one row tall")
             # Row order: Loop label, start +/- pair, times, end +/- pair, hint chips.
             order = []
             for child in hud._row.winfo_children():
@@ -2844,7 +2850,7 @@ class HudStateTests(unittest.TestCase):
                     order.append(child.cget("text"))
             self.assertEqual(order[0], "Loop  ")
             self.assertEqual(order[1], "STEP")
-            self.assertIn("16:45.00 - 17:12.00", order[2])
+            self.assertIn("16:45 - 17:12", order[2])
             self.assertEqual(order[3], "STEP")
             chips = [w for w in children if str(w.cget("cursor")) == "hand2"
                      and w.cget("text") not in ("+", "−")]

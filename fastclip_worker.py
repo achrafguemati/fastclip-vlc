@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -52,12 +52,12 @@ HOTKEY_FULL = 23      # picker only
 HOTKEY_ALL = 24       # picker only
 HOTKEY_CLOSE = 25     # picker only
 # Bar-only actions (never registered as keyboard hotkeys):
-HOTKEY_START_PLUS = 32   # loop start +0.01s
-HOTKEY_START_MINUS = 33  # loop start -0.01s
-HOTKEY_END_PLUS = 34     # loop end +0.01s
-HOTKEY_END_MINUS = 35    # loop end -0.01s
-STEP_START = 30          # bar marker: vertical +/- pair for the loop start
-STEP_END = 31            # bar marker: vertical +/- pair for the loop end
+HOTKEY_START_PLUS = 32   # loop start +1s
+HOTKEY_START_MINUS = 33  # loop start -1s
+HOTKEY_END_PLUS = 34     # loop end +1s
+HOTKEY_END_MINUS = 35    # loop end -1s
+STEP_START = 30          # bar marker: horizontal +/- pair for the loop start
+STEP_END = 31            # bar marker: horizontal +/- pair for the loop end
 VK_B = 0x42
 VK_N = 0x4E
 VK_V = 0x56
@@ -932,7 +932,7 @@ BAR_KEY_IDS = {
 
 
 # Loop-edge buttons on the bar: marker token -> widget type; each widget is a
-# vertical + / - pair that fires the matching bar-only action ids.
+# horizontal + / - pair that fires the matching bar-only action ids.
 STEP_MARKERS = {"[±S]": STEP_START, "[±E]": STEP_END}
 STEPPER_ACTIONS = {
     STEP_START: (HOTKEY_START_PLUS, HOTKEY_START_MINUS),
@@ -1104,7 +1104,7 @@ class Hud:
             logger.debug("HUD action failed", exc_info=True)
 
     def _add_stepper(self, marker: int) -> None:
-        """Add one vertical + / - pair for a loop edge to the bar row."""
+        """Add one horizontal + / - pair for a loop edge to the bar row."""
         tk = self._tk
         plus_id, minus_id = STEPPER_ACTIONS[marker]
         box = tk.Frame(self._row, bg="#0b0f17")
@@ -1113,7 +1113,7 @@ class Hud:
             btn = tk.Label(box, text=symbol, fg="#f8fafc", bg="#334155",
                            font=("Segoe UI", 9, "bold"), anchor="center",
                            padx=5, pady=0, cursor="hand2")
-            btn.pack(side="top", pady=(0, 1))
+            btn.pack(side="left", padx=(0, 1))
             btn.bind("<Button-1>", lambda _event, key=action: self._fire(key))
         return box
 
@@ -1706,7 +1706,7 @@ class FastClipWorker:
         if self.last_saved:
             return (f"Loop clip {self.last_clip_number} SAVED  |  {fmt_time(start)} - {fmt_time(end)}  |  N next  |  V stop  |  B new",
                     "#4ade80")
-        return (f"Loop  [±S] {fmt_time_cs(start)} - {fmt_time_cs(end)} [±E]"
+        return (f"Loop  [±S] {fmt_time(start)} - {fmt_time(end)} [±E]"
                 f"{HUD_SEP}N save{HUD_SEP}V cancel{HUD_SEP}B new start",
                 "#c084fc")
 
@@ -2462,8 +2462,8 @@ class FastClipWorker:
         self.last_range = (tidy_seconds(new_start), tidy_seconds(new_end))
         self.preview_guard_until = time.monotonic() + 0.5
         self.message = "paused"
-        self.last_action = (f"Loop {fmt_time_cs(self.last_range[0])} - "
-                            f"{fmt_time_cs(self.last_range[1])}")
+        self.last_action = (f"Loop {fmt_time(self.last_range[0])} - "
+                            f"{fmt_time(self.last_range[1])}")
         logger.info("nudge %s %+0.2f: %s - %s (jump to %s)",
                     edge, delta, self.last_range[0], self.last_range[1], target)
         self._show_loop_hud()
@@ -2808,7 +2808,7 @@ class FastClipWorker:
         elif ident in (HOTKEY_START_PLUS, HOTKEY_START_MINUS,
                        HOTKEY_END_PLUS, HOTKEY_END_MINUS):
             edge = "start" if ident in (HOTKEY_START_PLUS, HOTKEY_START_MINUS) else "end"
-            delta = 0.01 if ident in (HOTKEY_START_PLUS, HOTKEY_END_PLUS) else -0.01
+            delta = 1.0 if ident in (HOTKEY_START_PLUS, HOTKEY_END_PLUS) else -1.0
             self.handle_nudge_edge(edge, delta)
         else:
             return False
