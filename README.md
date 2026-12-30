@@ -48,6 +48,22 @@ automatically.
   playback first if needed; it also stops a running loop so you can step
   freely. Frame steps never change the bar text.
 
+- **Fine-tune an unsaved loop by 0.01s with the +/- buttons.** While a new clip
+  is looping, the bar shows hundredths and a vertical `+` / `−` pair on each
+  side of the range:
+
+  ```
+  [+]  16:45.00 - 17:12.00  [+]
+  [−]                        [−]
+  ```
+
+  The left pair moves the clip **start**, the right pair moves the clip **end**.
+  Each click moves that edge by 0.01s, jumps VLC to the new edge **paused**, and
+  keeps the loop armed - press Space to keep looping. N saves the clip with the
+  exact hundredths (cut with ffmpeg). Clicking below 00:00, past the other edge,
+  or past the end of the video is ignored with a brief red flash. The buttons
+  only appear on the unsaved loop bar; saved clips keep whole-second times.
+
 - **B** marks a new clip any time. If a loop is running, pressing **B** stops
   it and discards any unsaved mark. Saved clips are never deleted.
 - The two **B** presses use VLC's whole-second playback position, so wait until

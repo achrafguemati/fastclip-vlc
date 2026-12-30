@@ -269,6 +269,27 @@ class PureHelperTests(unittest.TestCase):
         worker.apply_video_hint()
         self.assertEqual(worker.video_path, r"D:\New\Clip.mkv")
 
+    def test_loop_edge_helpers_and_bar_markers(self):
+        self.assertEqual(fw.tidy_seconds(10.0), 10)
+        self.assertIsInstance(fw.tidy_seconds(10.0), int)
+        self.assertEqual(fw.tidy_seconds(10.374), 10.37)
+        self.assertEqual(fw.tidy_seconds(9.999), 10)
+        self.assertEqual(fw.fmt_seconds(10), "10")
+        self.assertEqual(fw.fmt_seconds(10.37), "10.37")
+        self.assertEqual(fw.fmt_time_cs(600), "10:00.00")
+        self.assertEqual(fw.fmt_time_cs(3665.25), "01:01:05.25")
+        self.assertEqual(fw.fmt_time_cs(-3), "00:00.00")
+        self.assertEqual(fw.STEP_MARKERS, {"[±S]": fw.STEP_START, "[±E]": fw.STEP_END})
+        self.assertEqual(fw.STEPPER_ACTIONS[fw.STEP_START],
+                         (fw.HOTKEY_START_PLUS, fw.HOTKEY_START_MINUS))
+        self.assertEqual(fw.STEPPER_ACTIONS[fw.STEP_END],
+                         (fw.HOTKEY_END_PLUS, fw.HOTKEY_END_MINUS))
+        # Stepper marks are bar-only: no keyboard key is grabbed for them.
+        for ident in (fw.STEP_START, fw.STEP_END, fw.HOTKEY_START_PLUS,
+                      fw.HOTKEY_START_MINUS, fw.HOTKEY_END_PLUS, fw.HOTKEY_END_MINUS):
+            self.assertNotIn(ident, fw.HOTKEYS)
+            self.assertNotIn(ident, fw.PICKER_HOTKEYS)
+
     def test_frame_rate_parsing_and_frame_time_format(self):
         self.assertEqual(fw.parse_frame_rate("30/1"), 30.0)
         self.assertAlmostEqual(fw.parse_frame_rate("24000/1001"), 23.976, places=3)
@@ -560,7 +581,7 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(worker.last_saved)
         self.assertEqual(rc.seeks, [10])
         self.assertTrue(hud.shows[-1]["sticky"])
-        self.assertIn("Loop 00:10 - 00:25", hud.shows[-1]["text"])
+        self.assertIn("Loop  [±S] 00:10.00 - 00:25.00 [±E]", hud.shows[-1]["text"])
         self.assertIn("N save", hud.shows[-1]["text"])
         self.assertEqual(worker.snapshot()["phase"], "looping")
         self.assertEqual(worker.snapshot()["last_saved"], "0")
@@ -728,7 +749,7 @@ class WorkerTests(unittest.TestCase):
         worker.handle_toggle_preview()
         self.assertTrue(worker.preview_active)
         self.assertEqual(rc.seeks, [10, 10])
-        self.assertIn("Loop 00:10 - 00:20", hud.shows[-1]["text"])
+        self.assertIn("Loop  [±S] 00:10.00 - 00:20.00 [±E]", hud.shows[-1]["text"])
         self.assertTrue(hud.shows[-1]["sticky"])
 
         # While a new start is pending, M explains what to do instead.
@@ -1853,6 +1874,187 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(rc.seek_percent_calls, [])
         self.assertFalse(rc.paused)
 
+    def _loop_worker(self, tmp, duration=100.0):
+        video = tmp / "video.mp4"
+        worker, rc, hud, data = make_worker(tmp)
+        worker.on_new_input(str(video))
+        activate_worker(worker, data, video)
+        worker._duration_path = str(video)
+        worker._duration_s = duration
+        return worker, rc, hud, data, video
+
+    def test_loop_edge_steppers_move_001_and_jump_paused(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data, video = self._loop_worker(tmp)
+        self._mark(worker, rc, 10, 25)
+        self.assertTrue(worker.preview_active)
+        rc.now = 12
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertIn("Loop  [±S] 00:10.00 - 00:25.00 [±E]", hud.last_bar["text"])
+        self.assertEqual((hud.last_bar["text"].count("[±S]"), hud.last_bar["text"].count("[±E]")), (1, 1))
+
+        # Click + on the start: jumps to 10.01s paused, loop stays armed.
+        rc.paused = False
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_START_PLUS))
+        self.assertEqual(rc.seek_percent_calls, [10.01])
+        self.assertEqual(worker.last_range, (10.01, 25))
+        self.assertTrue(rc.paused)
+        self.assertTrue(worker.preview_active)
+        self.assertFalse(worker.last_saved)
+        self.assertEqual(worker.message, "paused")
+        self.assertEqual(worker.snapshot()["last_action"], "Loop 00:10.01 - 00:25.00")
+        worker.tick()
+        self.assertIn("Loop  [±S] 00:10.01 - 00:25.00 [±E]", hud.last_bar["text"])
+
+        # Click - on the start: back to exactly 10.00 (whole seconds collapse to int).
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_START_MINUS))
+        self.assertEqual(rc.seek_percent_calls, [10.01, 10.0])
+        self.assertEqual(worker.last_range, (10, 25))
+        self.assertTrue(rc.paused)
+        self.assertTrue(worker.preview_active)
+
+        # Click + on the end: 25.01, jumps to the end edge paused.
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_END_PLUS))
+        self.assertEqual(rc.seek_percent_calls, [10.01, 10.0, 25.01])
+        self.assertEqual(worker.last_range, (10, 25.01))
+        self.assertTrue(rc.paused)
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.snapshot()["last_action"], "Loop 00:10.00 - 00:25.01")
+
+        # Click - on the end: back to 25.00.
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_END_MINUS))
+        self.assertEqual(rc.seek_percent_calls, [10.01, 10.0, 25.01, 25.0])
+        self.assertEqual(worker.last_range, (10, 25))
+        worker.tick()
+        self.assertIn("Loop  [±S] 00:10.00 - 00:25.00 [±E]", hud.last_bar["text"])
+
+        # Outside an unsaved loop the stepper actions do nothing.
+        worker.preview_active = False
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_START_PLUS))
+        self.assertEqual(len(rc.seek_percent_calls), 4)
+        self.assertEqual(worker.last_range, (10, 25))
+
+    def test_loop_edge_steppers_reject_out_of_bounds_with_red_flash(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data, video = self._loop_worker(tmp, duration=30.0)
+        self._mark(worker, rc, 0, 25)
+        rc.paused = False
+        calls = len(rc.seek_percent_calls)
+        shows = len(hud.shows)
+        # Start cannot go below 00:00.00.
+        worker.dispatch_hotkey(fw.HOTKEY_START_MINUS)
+        self.assertEqual(len(rc.seek_percent_calls), calls)
+        self.assertEqual(worker.last_range, (0, 25))
+        self.assertFalse(rc.paused, "an invalid click must not pause or move VLC")
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+        self.assertEqual(hud.shows[-1]["duration"], 0.35)
+        self.assertIn("00:00.00 - 00:25.00", hud.shows[-1]["text"])
+        self.assertEqual(len(hud.shows), shows + 1)
+
+        # Start cannot reach or pass the end.
+        worker.last_range = (24.99, 25)
+        worker.dispatch_hotkey(fw.HOTKEY_START_PLUS)
+        self.assertEqual(len(rc.seek_percent_calls), calls)
+        self.assertEqual(worker.last_range, (24.99, 25))
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+
+        # End cannot reach or pass the start.
+        worker.last_range = (10, 10.01)
+        worker.dispatch_hotkey(fw.HOTKEY_END_MINUS)
+        self.assertEqual(len(rc.seek_percent_calls), calls)
+        self.assertEqual(worker.last_range, (10, 10.01))
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+
+        # End cannot go past the video duration.
+        worker.last_range = (10, 30)
+        worker.dispatch_hotkey(fw.HOTKEY_END_PLUS)
+        self.assertEqual(len(rc.seek_percent_calls), calls)
+        self.assertEqual(worker.last_range, (10, 30))
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+
+        # A saved clip's loop bar has no steppers.
+        worker.last_range = (10, 25)
+        self._save(worker)
+        worker.tick()
+        self.assertTrue(worker.last_saved)
+        self.assertTrue(worker.preview_active)
+        worker.dispatch_hotkey(fw.HOTKEY_END_PLUS)
+        self.assertEqual(len(rc.seek_percent_calls), calls)
+        self.assertEqual(worker.last_range, (10, 25))
+
+    def test_looping_does_not_wrap_while_paused_on_an_edge(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data, video = self._loop_worker(tmp)
+        self._mark(worker, rc, 10, 25)
+        self.assertEqual(rc.seeks, [10])
+        # Paused at the end edge (e.g. after a + / - click or frame step): no wrap.
+        rc.now = 25
+        rc.paused = True
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertEqual(rc.seeks, [10])
+        self.assertTrue(worker.preview_active)
+        # Resuming playback (Space) makes the loop wrap again away from the edge.
+        rc.paused = False
+        rc.now = 24
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        rc.now = 25
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertEqual(rc.seeks, [10, 10])
+
+        # Fractional edges: wrap at the nearest whole second VLC reports and
+        # seek back to the exact fractional start with a percent seek.
+        rc.paused = False
+        worker.last_range = (10.01, 25.66)
+        rc.now = 25
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertEqual(rc.seek_percent_calls, [])
+        rc.now = 26
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertEqual(rc.seek_percent_calls, [10.01])
+
+    def test_fractional_nudged_range_saves_exact_hundredths(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data, video = self._loop_worker(tmp)
+        self._mark(worker, rc, 10, 25)
+        rc.paused = False
+        worker.dispatch_hotkey(fw.HOTKEY_START_PLUS)
+        worker.dispatch_hotkey(fw.HOTKEY_END_PLUS)
+        self.assertEqual(worker.last_range, (10.01, 25.01))
+        self._save(worker)
+        self.assertEqual(len(worker.jobs), 1)
+        job = worker.jobs[0]
+        self.assertEqual((job.start, job.end), (10.01, 25.01))
+        self.assertEqual(job.cmd[job.cmd.index("-ss") + 1], "10.01")
+        self.assertEqual(job.cmd[job.cmd.index("-to") + 1], "25.01")
+        self.assertEqual(job.cmd[-1], str(video.parent / "Clips" / "video - clip 1.mp4"))
+        rc.now = 12
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(len(worker.clips), 1)
+        self.assertEqual((worker.clips[0].start, worker.clips[0].end), (10.01, 25.01))
+        tsv_path = fw.clips_file_path(data, str(video))
+        tsv = tsv_path.read_text(encoding="utf-8")
+        self.assertIn("1\t10.01\t25.01\t", tsv)
+        loaded = fw.load_clips(tsv_path)
+        self.assertEqual((loaded[0].start, loaded[0].end), (10.01, 25.01))
+        # The picker list still shows whole seconds for saved clips.
+        worker.handle_picker_next()
+        self.assertIn("00:10 - 00:25", hud.shows[-1]["text"])
+
     def test_clip_detection_bar_appears_inside_saved_clip_and_resets_after(self):
         tmp = Path(tempfile.mkdtemp())
         video = tmp / "video.mp4"
@@ -2159,7 +2361,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.3")
+        self.assertEqual(desc.version, "2.4")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2180,6 +2382,8 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("B start / end", g.FastClip.INSTRUCTIONS)
         self.assertIn("Press E (VLC's own next frame) or A (previous frame)", g.FastClip.INSTRUCTIONS)
         self.assertIn("frame stepping is never shown on the bar", g.FastClip.INSTRUCTIONS)
+        self.assertIn("move that edge by 0.01 seconds", g.FastClip.INSTRUCTIONS)
+        self.assertIn("VLC jumps to the new edge paused and the loop stays armed", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
@@ -2200,6 +2404,13 @@ class LuaPanelTests(unittest.TestCase):
         limited = g.FastClip.parse_clips(text, 1)
         self.assertEqual(limited[1].number, 3)
         self.assertIsNone(limited[2])
+        decimals = g.FastClip.parse_clips(
+            "4\t10.25\t25.75\tC:\\Videos\\Clips\\d.mp4\n5\t1.2\t1.1\tC:\\bad.mp4\n", 6)
+        self.assertEqual(len(decimals), 1)
+        self.assertEqual(decimals[1].number, 4)
+        self.assertEqual(decimals[1].start, 10.25)
+        self.assertEqual(decimals[1]["end"], 25.75)
+        self.assertEqual(g.FastClip.fmt_time(10.25), "00:10")
 
         clips_file = self._write_clips([(1, 10, 25, r"C:\Clips\b.mp4"), (2, 25, 40, r"C:\Clips\c.mp4")])
         read_back = g.FastClip.read_clips(str(clips_file), 6)
@@ -2593,6 +2804,56 @@ class HudStateTests(unittest.TestCase):
             chips[3].event_generate("<Button-1>", x=2, y=2)
             hud._root.update()
             self.assertEqual(got[2:], [fw.HOTKEY_LEFT, fw.HOTKEY_PICKER, fw.HOTKEY_FULL])
+        finally:
+            hud.close()
+
+    def test_loop_stepper_buttons_render_beside_times_and_click(self):
+        hud = fw.Hud(enabled=True)
+        if not hud.enabled:
+            self.skipTest("tkinter display not available")
+        try:
+            got = []
+            hud.on_action = got.append
+            hud._paint("Loop  [±S] 16:45.00 - 17:12.00 [±E]  |  N save  |  V cancel  |  B new start",
+                       "#c084fc", (100, 100, 900, 600))
+            hud._root.update()
+
+            def walk(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from walk(child)
+
+            children = list(walk(hud._row))
+            stepper_labels = [w for w in children if str(w.cget("cursor")) == "hand2"
+                              and w.cget("text") in ("+", "−")]
+            self.assertEqual([w.cget("text") for w in stepper_labels],
+                             ["+", "−", "+", "−"])
+            frames = [w for w in hud._row.winfo_children()
+                      if w.winfo_class() == "Frame"]
+            self.assertEqual(len(frames), 2)
+            self.assertEqual([c.cget("text") for c in frames[0].winfo_children()],
+                             ["+", "−"])
+            self.assertEqual([c.cget("text") for c in frames[1].winfo_children()],
+                             ["+", "−"])
+            # Row order: Loop label, start +/- pair, times, end +/- pair, hint chips.
+            order = []
+            for child in hud._row.winfo_children():
+                if child.winfo_class() == "Frame":
+                    order.append("STEP")
+                else:
+                    order.append(child.cget("text"))
+            self.assertEqual(order[0], "Loop  ")
+            self.assertEqual(order[1], "STEP")
+            self.assertIn("16:45.00 - 17:12.00", order[2])
+            self.assertEqual(order[3], "STEP")
+            chips = [w for w in children if str(w.cget("cursor")) == "hand2"
+                     and w.cget("text") not in ("+", "−")]
+            self.assertEqual([w.cget("text") for w in chips], ["N", "V", "B"])
+            for label in stepper_labels:
+                label.event_generate("<Button-1>", x=2, y=2)
+            hud._root.update()
+            self.assertEqual(got, [fw.HOTKEY_START_PLUS, fw.HOTKEY_START_MINUS,
+                                   fw.HOTKEY_END_PLUS, fw.HOTKEY_END_MINUS])
         finally:
             hud.close()
 

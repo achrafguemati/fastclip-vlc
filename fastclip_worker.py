@@ -13,6 +13,7 @@ import configparser
 import ctypes
 import hashlib
 import logging
+import math
 import os
 import queue
 import re
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -50,6 +51,13 @@ HOTKEY_ENTER = 22     # picker only
 HOTKEY_FULL = 23      # picker only
 HOTKEY_ALL = 24       # picker only
 HOTKEY_CLOSE = 25     # picker only
+# Bar-only actions (never registered as keyboard hotkeys):
+HOTKEY_START_PLUS = 32   # loop start +0.01s
+HOTKEY_START_MINUS = 33  # loop start -0.01s
+HOTKEY_END_PLUS = 34     # loop end +0.01s
+HOTKEY_END_MINUS = 35    # loop end -0.01s
+STEP_START = 30          # bar marker: vertical +/- pair for the loop start
+STEP_END = 31            # bar marker: vertical +/- pair for the loop end
 VK_B = 0x42
 VK_N = 0x4E
 VK_V = 0x56
@@ -105,6 +113,31 @@ def fmt_time(seconds: int) -> str:
     if hours:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
+
+
+def tidy_seconds(value: float) -> int | float:
+    """Round seconds to 0.01s; keep whole values as ints for clean state/TSV."""
+    value = round(float(value), 2)
+    if abs(value - round(value)) < 1e-9:
+        return int(round(value))
+    return value
+
+
+def fmt_seconds(value: float) -> str:
+    """Text form of a tidy timestamp: 10 or 10.37 (never 10.0)."""
+    value = tidy_seconds(value)
+    return str(value) if isinstance(value, int) else f"{value:.2f}"
+
+
+def fmt_time_cs(seconds: float) -> str:
+    """Format seconds as MM:SS.cc (or HH:MM:SS.cc) for loop edge editing."""
+    total_cs = int(round(max(0.0, float(seconds)) * 100.0))
+    total, cs = divmod(total_cs, 100)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{cs:02d}"
+    return f"{minutes:02d}:{secs:02d}.{cs:02d}"
 
 
 def default_data_dir() -> Path:
@@ -276,6 +309,30 @@ def probe_video_fps(path: str, ffmpeg: str = "ffmpeg") -> float | None:
         rate = parse_frame_rate(line)
         if rate and 1.0 <= rate <= 240.0:
             return rate
+    return None
+
+
+def probe_video_duration(path: str, ffmpeg: str = "ffmpeg") -> float | None:
+    """Ask ffprobe for the container duration in seconds; None when unavailable."""
+    try:
+        proc = subprocess.run(
+            [ffprobe_for(ffmpeg), "-v", "error",
+             "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=6,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        try:
+            value = float(line.strip())
+        except ValueError:
+            continue
+        if math.isfinite(value) and value > 0:
+            return value
     return None
 
 
@@ -874,6 +931,16 @@ BAR_KEY_IDS = {
 }
 
 
+# Loop-edge buttons on the bar: marker token -> widget type; each widget is a
+# vertical + / - pair that fires the matching bar-only action ids.
+STEP_MARKERS = {"[±S]": STEP_START, "[±E]": STEP_END}
+STEPPER_ACTIONS = {
+    STEP_START: (HOTKEY_START_PLUS, HOTKEY_START_MINUS),
+    STEP_END: (HOTKEY_END_PLUS, HOTKEY_END_MINUS),
+}
+_STEP_SPLIT_RE = re.compile(r"(\[±[SE]\])")
+
+
 def hud_segments(text: str) -> tuple[str, list[tuple[str, int | None]]]:
     """Split a bar line into its status and clickable key chips.
 
@@ -1036,15 +1103,39 @@ class Hud:
         except Exception:
             logger.debug("HUD action failed", exc_info=True)
 
+    def _add_stepper(self, marker: int) -> None:
+        """Add one vertical + / - pair for a loop edge to the bar row."""
+        tk = self._tk
+        plus_id, minus_id = STEPPER_ACTIONS[marker]
+        box = tk.Frame(self._row, bg="#0b0f17")
+        box.pack(side="left", padx=5)
+        for symbol, action in (("+", plus_id), ("−", minus_id)):
+            btn = tk.Label(box, text=symbol, fg="#f8fafc", bg="#334155",
+                           font=("Segoe UI", 9, "bold"), anchor="center",
+                           padx=5, pady=0, cursor="hand2")
+            btn.pack(side="top", pady=(0, 1))
+            btn.bind("<Button-1>", lambda _event, key=action: self._fire(key))
+        return box
+
     def _paint(self, text: str, color: str,
                rect: tuple[int, int, int, int] | None) -> None:
         status, items = hud_segments(text)
         tk = self._tk
         for child in self._row.winfo_children():
             child.destroy()
-        self._status_label = tk.Label(self._row, text=status, fg=color, bg="#0b0f17",
-                                      font=("Segoe UI", 10, "bold"), anchor="w")
-        self._status_label.pack(side="left")
+        self._status_label = None
+        for chunk in _STEP_SPLIT_RE.split(status):
+            if not chunk:
+                continue
+            marker = STEP_MARKERS.get(chunk)
+            if marker is not None:
+                self._add_stepper(marker)
+                continue
+            lbl = tk.Label(self._row, text=chunk, fg=color, bg="#0b0f17",
+                           font=("Segoe UI", 10, "bold"), anchor="w")
+            lbl.pack(side="left")
+            if self._status_label is None:
+                self._status_label = lbl
         self._hint_label = None
         for label_text, ident in items:
             if ident is None:
@@ -1219,8 +1310,8 @@ def pid_window_rects(pid: int) -> list[tuple[int, int, int, int]]:
 @dataclass
 class ClipJob:
     number: int
-    start: int
-    end: int
+    start: int | float
+    end: int | float
     output: Path
     proc: subprocess.Popen
     log_path: Path
@@ -1231,8 +1322,8 @@ class ClipJob:
 @dataclass
 class ClipEntry:
     number: int
-    start: int
-    end: int
+    start: int | float
+    end: int | float
     file: str
 
 
@@ -1254,9 +1345,13 @@ def load_clips(path: Path | None) -> list[ClipEntry]:
         if len(parts) < 4:
             continue
         try:
-            number, start, end = int(parts[0]), int(parts[1]), int(parts[2])
+            number = int(parts[0])
+            start, end = float(parts[1]), float(parts[2])
+            if not (math.isfinite(start) and math.isfinite(end)):
+                continue
         except ValueError:
             continue
+        start, end = tidy_seconds(start), tidy_seconds(end)
         if number > 0 and end > start >= 0:
             entries.append(ClipEntry(number=number, start=start, end=end, file=parts[3].strip()))
     entries.sort(key=lambda c: c.number)
@@ -1267,7 +1362,8 @@ def save_clips(path: Path | None, entries: list[ClipEntry]) -> None:
     if not path:
         return
     lines = [
-        f"{entry.number}\t{entry.start}\t{entry.end}\t{sanitise_value(entry.file)}"
+        f"{entry.number}\t{fmt_seconds(entry.start)}\t{fmt_seconds(entry.end)}\t"
+        f"{sanitise_value(entry.file)}"
         for entry in sorted(entries, key=lambda c: c.number)
     ]
     write_text_atomic(path, "\n".join(lines) + ("\n" if lines else ""))
@@ -1317,6 +1413,8 @@ class FastClipWorker:
         self.detected_clip: ClipEntry | None = None
         self._frame_fps_path: str | None = None
         self._frame_fps: float | None = None
+        self._duration_path: str | None = None
+        self._duration_s: float | None = None
         self._frame_pos_ms: float | None = None
         self._frame_offset: float | None = None
         self._frame_last_frames: int | None = None
@@ -1368,6 +1466,8 @@ class FastClipWorker:
         self._frame_last_frames = None
         self._frame_fps_path = None
         self._frame_fps = None
+        self._duration_path = None
+        self._duration_s = None
 
     def _forget_frame_position(self) -> None:
         self._frame_pos_ms = None
@@ -1606,7 +1706,8 @@ class FastClipWorker:
         if self.last_saved:
             return (f"Loop clip {self.last_clip_number} SAVED  |  {fmt_time(start)} - {fmt_time(end)}  |  N next  |  V stop  |  B new",
                     "#4ade80")
-        return (f"Loop {fmt_time(start)} - {fmt_time(end)}  |  N save  |  V cancel  |  B new start",
+        return (f"Loop  [±S] {fmt_time_cs(start)} - {fmt_time_cs(end)} [±E]"
+                f"{HUD_SEP}N save{HUD_SEP}V cancel{HUD_SEP}B new start",
                 "#c084fc")
 
     def _show_loop_hud(self) -> None:
@@ -2227,14 +2328,11 @@ class FastClipWorker:
 
     def _seek_paused_to_ms(self, target_ms: float) -> bool:
         """Seek while paused: oldrc blocks seek when paused, so resume, seek, pause."""
-        try:
-            length = self.rc.get_length()
-        except RcError:
-            length = 0
+        length = self._video_duration_s()
         if not length or length <= 0:
             self.fail("VLC did not report the video length.")
             return False
-        percent = max(0.0, min(100.0, (target_ms / (length * 1000.0)) * 100.0))
+        percent = round(max(0.0, min(100.0, (target_ms / (length * 1000.0)) * 100.0)), 6)
         frames_before = self._read_frame_stats()
         try:
             self.rc.resume_if_paused()
@@ -2293,6 +2391,82 @@ class FastClipWorker:
         self.last_action = f"Previous frame at {fmt_frame_time(target)}"
         self.message = "paused"
         logger.info("frame prev: %s", self.last_action)
+        self.save_state()
+
+    def _video_duration_s(self) -> float | None:
+        """Exact container duration when ffprobe knows it, else VLC's seconds."""
+        path = self.video_path or ""
+        if path and self._duration_path == path:
+            return self._duration_s
+        duration = None
+        if path:
+            duration = probe_video_duration(path, self.settings.get("ffmpeg", "ffmpeg"))
+        if not duration and self.rc is not None:
+            try:
+                length = self.rc.get_length()
+            except RcError:
+                length = 0
+            if length and length > 0:
+                duration = float(length)
+        self._duration_path = path
+        self._duration_s = duration
+        return duration
+
+    def _loop_wrap_threshold(self) -> float:
+        """Second at which to wrap: whole-second end as-is, fractional to nearest."""
+        end = float(self.last_range[1])
+        if end == int(end):
+            return end
+        return float(math.floor(end + 0.5))
+
+    def _seek_loop_start(self) -> None:
+        """Seek playback back to the loop start, exact for fractional edges."""
+        start = self.last_range[0]
+        duration = self._video_duration_s()
+        if duration and abs(float(start) - round(float(start))) > 1e-9:
+            self.rc.seek_percent(round(float(start) / float(duration) * 100.0, 6))
+        else:
+            self.rc.seek(start)
+
+    def _flash_loop_limit(self) -> None:
+        """Brief red pulse on the loop bar when an edge cannot move further."""
+        text, _color = self._loop_hud()
+        self.toast(text, color="#f87171", duration=0.35)
+
+    def handle_nudge_edge(self, edge: str, delta: float) -> None:
+        """Bar +/- click: move one loop edge by delta and jump VLC there paused."""
+        if not self._require_video():
+            return
+        if not self.preview_active or not self.last_range or self.last_saved:
+            return
+        if self._range_saving(self.last_range) is not None:
+            return
+        start, end = self.last_range
+        new_start, new_end = float(start), float(end)
+        duration = self._video_duration_s()
+        if edge == "start":
+            new_start = round(float(start) + float(delta), 2)
+            if new_start < 0 or new_start >= end:
+                self._flash_loop_limit()
+                return
+        elif edge == "end":
+            new_end = round(float(end) + float(delta), 2)
+            if new_end <= start or (duration is not None and new_end > duration + 1e-6):
+                self._flash_loop_limit()
+                return
+        else:
+            return
+        target = new_start if edge == "start" else new_end
+        if not self._seek_paused_to_ms(target * 1000.0):
+            return
+        self.last_range = (tidy_seconds(new_start), tidy_seconds(new_end))
+        self.preview_guard_until = time.monotonic() + 0.5
+        self.message = "paused"
+        self.last_action = (f"Loop {fmt_time_cs(self.last_range[0])} - "
+                            f"{fmt_time_cs(self.last_range[1])}")
+        logger.info("nudge %s %+0.2f: %s - %s (jump to %s)",
+                    edge, delta, self.last_range[0], self.last_range[1], target)
+        self._show_loop_hud()
         self.save_state()
 
     def handle_mark(self) -> None:
@@ -2631,6 +2805,11 @@ class FastClipWorker:
             self.handle_loop_detected()
         elif ident == HOTKEY_FRAME_PREV:
             self.handle_frame_prev()
+        elif ident in (HOTKEY_START_PLUS, HOTKEY_START_MINUS,
+                       HOTKEY_END_PLUS, HOTKEY_END_MINUS):
+            edge = "start" if ident in (HOTKEY_START_PLUS, HOTKEY_START_MINUS) else "end"
+            delta = 0.01 if ident in (HOTKEY_START_PLUS, HOTKEY_END_PLUS) else -0.01
+            self.handle_nudge_edge(edge, delta)
         else:
             return False
         return True
@@ -2782,11 +2961,20 @@ class FastClipWorker:
                     current = self.rc.get_time()
                 except RcError:
                     current = None
-                if current is not None and current >= self.last_range[1]:
+                wrap_at = self._loop_wrap_threshold()
+                paused = False
+                if current is not None and current >= wrap_at:
+                    try:
+                        paused = self.rc.is_paused()
+                    except RcError:
+                        paused = False
+                # While paused on an edge (e.g. after a +/- nudge) do not wrap;
+                # pressing Space resumes playback and the loop wraps again.
+                if current is not None and current >= wrap_at and not paused:
                     try:
                         logger.info("preview wrap: %s reached %s, seeking back to %s",
-                                    current, self.last_range[1], self.last_range[0])
-                        self.rc.seek(self.last_range[0])
+                                    current, wrap_at, self.last_range[0])
+                        self._seek_loop_start()
                         self.preview_guard_until = time.monotonic() + 0.9
                     except RcError as exc:
                         self.preview_active = False
