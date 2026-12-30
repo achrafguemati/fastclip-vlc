@@ -6,7 +6,9 @@ listed inside the VLC panel so you can replay or jump back to them.
 
 ## Keys
 
-All keys are single unmodified letters - no Shift, Ctrl or Alt.
+All keys are single unmodified letters - no Shift, Ctrl or Alt. **Every key
+shown on the bar is also a clickable button**, so you can use FastClip with the
+mouse only (click B to mark, B again to loop, N to save, C for clips, etc.).
 
 | Key | What it does |
 | --- | --- |
@@ -93,10 +95,10 @@ a new clip, press **Refresh Status** to add it to the list.
 The panel starts the hidden keyboard helper automatically when it opens, and
 opening (or refreshing) the panel starts FastClip for the video currently
 playing. On screen, a **slim always-on bar** sits at the top centre of the active VLC
-window (about 30 px tall, translucent, click-through and never taking focus).
-It hides itself when VLC is not the foreground window and comes back by
-itself when you return. The left side shows the current state in colour; the
-right side shows **only the keys that work right now**, for example:
+window (about 34 px tall, translucent, never taking keyboard focus). It hides
+itself when VLC is not the foreground window and comes back by itself when you
+return. The left side shows the current state in colour; the right side shows
+**only the keys that work right now**, each as a clickable chip, for example:
 
 - `Ready  |  B start / end = loop  |  C clips (2)`
 - `Start A 00:42  |  B again = end + loop  |  V cancel`
@@ -108,6 +110,12 @@ right side shows **only the keys that work right now**, for example:
 - `Pick clip 2/3  |  #2  00:42 - 00:58  |  Left/Right  |  C loop  |  F full  |  A all  |  V close`
 - `Playing clip #2 FULL  |  00:42 - 00:58  |  ends in 7s  |  N next  |  V stop`
 - `Playing all clips 2/3  |  clip #2  00:42 - 00:58  |  next in 7s  |  N next  |  V stop`
+
+Click any key chip on the bar with the mouse to do exactly what that key does:
+`B` marks start/end and loops, `N` saves or jumps to the next clip, `C` opens
+the picker, `Left`/`Right` choose, `F` plays full, `A` plays all, `M` replays
+the loop, `V` stops or closes. Clicking a chip does not take focus away from
+VLC, so keyboard keys keep working too.
 
 Short messages (saved, jumped, errors) appear on the same bar for a moment and
 then the persistent bar returns automatically.
@@ -186,7 +194,7 @@ The helper exits by itself when VLC closes.
 - **Helper not active** - open **View > FastClip** and click **Start Keyboard
   Clipping**. Check `%LOCALAPPDATA%\FastClip\fastclip.log`.
 - **"VLC remote control is not reachable"** - the `vlcrc` settings are not
-  active. Confirm `extraintf=pause_click:rc`, `rc-host=127.0.0.1:42121` and
+  active. Confirm `extraintf=pause_click:rc`, `rc-host=127.0.0.1:0` and
   `rc-quiet=1`, then fully restart VLC.
 - **Hotkeys do nothing** - make sure the VLC video window is in front (not a
   browser or Explorer). Look for `hotkeys registered` in `fastclip.log`. If it

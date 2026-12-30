@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "1.9.0"
+VERSION = "2.0.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -744,17 +744,63 @@ def split_hud_text(text: str) -> tuple[str, str]:
     return text, ""
 
 
+# Key chips shown on the bar: label -> hotkey id used by dispatch_hotkey().
+BAR_KEY_IDS = {
+    "B": HOTKEY_A, "N": HOTKEY_SAVE, "V": HOTKEY_CANCEL, "M": HOTKEY_PREVIEW,
+    "C": HOTKEY_PICKER, "F": HOTKEY_FULL, "A": HOTKEY_ALL,
+    "Esc": HOTKEY_CLOSE, "Enter": HOTKEY_ENTER,
+}
+
+
+def hud_segments(text: str) -> tuple[str, list[tuple[str, int | None]]]:
+    """Split a bar line into its status and clickable key chips.
+
+    Returns (status, items). Each item is (label_text, hotkey_id or None):
+    a hint segment that starts with a FastClip key becomes a clickable chip
+    followed by the rest of the hint as plain text; all other text stays plain.
+    """
+    text = text or ""
+    if HUD_SEP not in text:
+        return text, []
+    parts = text.split(HUD_SEP)
+    items: list[tuple[str, int | None]] = []
+    for seg in parts[1:]:
+        items.append((HUD_SEP, None))
+        seg = seg.strip()
+        if not seg:
+            continue
+        if seg.startswith("Left/Right"):
+            items.append(("Left", HOTKEY_LEFT))
+            items.append((" ", None))
+            items.append(("Right", HOTKEY_RIGHT))
+            rest = seg[len("Left/Right"):]
+            if rest:
+                items.append((rest, None))
+            continue
+        match = re.match(r"^([A-Za-z]+)(\s+.*)?$", seg)
+        if match and match.group(1) in BAR_KEY_IDS:
+            items.append((match.group(1), BAR_KEY_IDS[match.group(1)]))
+            if match.group(2):
+                items.append((match.group(2), None))
+        else:
+            items.append((seg, None))
+    return parts[0], items
+
+
 class Hud:
     """Slim always-on overlay bar pinned near the top of the active VLC window.
 
     The bar shows a pinned, context-sensitive line (current state plus only the
-    keys that make sense right now). Short toast messages temporarily replace it
-    and then the bar comes back. It hides itself while VLC is not the foreground
-    window and never takes focus or clicks away from VLC.
+    keys that make sense right now). Every key on the bar is a clickable chip,
+    so the same actions work with the mouse alone. Short toast messages
+    temporarily replace it and then the bar comes back. It hides itself while
+    VLC is not the foreground window and never takes keyboard focus away from
+    VLC.
     """
 
     def __init__(self, enabled: bool = True):
         self.enabled = False
+        self.on_action = None
         self._pinned_text = ""
         self._pinned_color = "#4ade80"
         self._toast_until: float | None = None
@@ -792,19 +838,16 @@ class Hud:
             frame.pack(fill="both", expand=True)
             accent = tk.Frame(frame, bg="#4ade80", width=3)
             accent.pack(side="left", fill="y", padx=(0, 9))
-            status_label = tk.Label(frame, text="", fg="#4ade80", bg="#0b0f17",
-                                    font=("Segoe UI", 10, "bold"), anchor="w")
-            status_label.pack(side="left")
-            hint_label = tk.Label(frame, text="", fg="#cbd5e1", bg="#0b0f17",
-                                  font=("Segoe UI", 10), anchor="w")
-            hint_label.pack(side="left")
+            row = tk.Frame(frame, bg="#0b0f17")
+            row.pack(side="left")
             overlay.update_idletasks()
             self._root = root
             self._overlay = overlay
             self._frame = frame
             self._accent = accent
-            self._status_label = status_label
-            self._hint_label = hint_label
+            self._row = row
+            self._status_label = None
+            self._hint_label = None
             self._overlay_hwnd = int(overlay.winfo_id())
             self._apply_noactivate()
             self.enabled = True
@@ -819,9 +862,12 @@ class Hud:
             hwnd = user32.GetAncestor(self._overlay.winfo_id(), GA_ROOT) or self._overlay.winfo_id()
             self._overlay_hwnd = int(hwnd)
             ex_style = user32.GetWindowLongPtrW(hwnd, HUD_GWL_EXSTYLE)
+            # Keep VLC focused (NOACTIVATE) but accept mouse clicks on the
+            # key chips (no WS_EX_TRANSPARENT).
             user32.SetWindowLongPtrW(
                 hwnd, HUD_GWL_EXSTYLE,
-                ex_style | HUD_WS_EX_NOACTIVATE | HUD_WS_EX_TOOLWINDOW | HUD_WS_EX_TRANSPARENT,
+                (ex_style | HUD_WS_EX_NOACTIVATE | HUD_WS_EX_TOOLWINDOW)
+                & ~HUD_WS_EX_TRANSPARENT,
             )
         except Exception:
             logger.debug("could not set HUD window style", exc_info=True)
@@ -858,11 +904,38 @@ class Hud:
         y = max(0, min(y, sh - height))
         self._overlay.geometry(f"{width}x{height}+{x}+{y}")
 
+    def _fire(self, ident: int) -> None:
+        """Run a bar key chip click (queued as the same action as that key)."""
+        callback = self.on_action
+        if callback is None:
+            return
+        try:
+            callback(ident)
+        except Exception:
+            logger.debug("HUD action failed", exc_info=True)
+
     def _paint(self, text: str, color: str,
                rect: tuple[int, int, int, int] | None) -> None:
-        status, hint = split_hud_text(text)
-        self._status_label.config(text=status, fg=color)
-        self._hint_label.config(text=hint)
+        status, items = hud_segments(text)
+        tk = self._tk
+        for child in self._row.winfo_children():
+            child.destroy()
+        self._status_label = tk.Label(self._row, text=status, fg=color, bg="#0b0f17",
+                                      font=("Segoe UI", 10, "bold"), anchor="w")
+        self._status_label.pack(side="left")
+        self._hint_label = None
+        for label_text, ident in items:
+            if ident is None:
+                lbl = tk.Label(self._row, text=label_text, fg="#cbd5e1", bg="#0b0f17",
+                               font=("Segoe UI", 10), anchor="w")
+            else:
+                lbl = tk.Label(self._row, text=label_text, fg="#f8fafc", bg="#334155",
+                               font=("Segoe UI", 9, "bold"), anchor="center",
+                               padx=6, pady=1, cursor="hand2")
+                lbl.bind("<Button-1>", lambda _event, key=ident: self._fire(key))
+                if self._hint_label is None:
+                    self._hint_label = lbl
+            lbl.pack(side="left")
         self._accent.config(bg=color)
         self._reposition(rect)
         self._overlay.deiconify()
@@ -2509,6 +2582,8 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
         worker._client_paths[worker.active_pid] = initial_path
 
     events: "queue.Queue[int]" = queue.Queue()
+    # Mouse clicks on the bar's key chips feed the same queue as hotkeys.
+    hud.on_action = events.put
     hotkeys = HotkeyListener(events, picker_state=lambda: worker.picker_open,
                              active_state=lambda: worker.hotkeys_enabled())
     hotkeys.start()

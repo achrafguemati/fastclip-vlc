@@ -1872,7 +1872,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "1.9")
+        self.assertEqual(desc.version, "2.0")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -1886,6 +1886,7 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("A plays all saved clips full", g.FastClip.INSTRUCTIONS)
         self.assertIn("press N to jump to the next saved clip", g.FastClip.INSTRUCTIONS)
         self.assertIn("Videos that already have saved clips show the bar automatically", g.FastClip.INSTRUCTIONS)
+        self.assertIn("Every key on the bar is also clickable", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
@@ -2238,6 +2239,62 @@ class HudStateTests(unittest.TestCase):
             ("Loop clip 1 SAVED", "  |  00:10 - 00:25  |  V stop  |  B new"),
         )
         self.assertEqual(fw.split_hud_text("! No saved clips"), ("! No saved clips", ""))
+
+    def test_hud_segments_turn_keys_into_clickable_chips(self):
+        status, items = fw.hud_segments("Ready  |  B start / end = loop  |  C clips (2)")
+        self.assertEqual(status, "Ready")
+        self.assertEqual(items, [
+            ("  |  ", None), ("B", fw.HOTKEY_A), (" start / end = loop", None),
+            ("  |  ", None), ("C", fw.HOTKEY_PICKER), (" clips (2)", None),
+        ])
+        _status, items = fw.hud_segments(
+            "Pick clip 1/2  |  #2  00:10 - 00:20  |  Left/Right  |  C loop  |  F full  |  A all  |  V close")
+        chips = [(text, ident) for text, ident in items if ident is not None]
+        self.assertEqual(chips, [
+            ("Left", fw.HOTKEY_LEFT), ("Right", fw.HOTKEY_RIGHT),
+            ("C", fw.HOTKEY_PICKER), ("F", fw.HOTKEY_FULL),
+            ("A", fw.HOTKEY_ALL), ("V", fw.HOTKEY_CANCEL),
+        ])
+        # Segments that do not start with a key (times, counts, timers) stay plain.
+        _status, items = fw.hud_segments(
+            "Playing clip #2 FULL  |  00:10 - 00:20  |  ends in 7s  |  N next  |  V stop")
+        self.assertEqual([(t, i) for t, i in items if i is not None],
+                         [("N", fw.HOTKEY_SAVE), ("V", fw.HOTKEY_CANCEL)])
+        self.assertIn(("00:10 - 00:20", None), items)
+        self.assertIn(("ends in 7s", None), items)
+        self.assertEqual(fw.hud_segments("! No saved clips"), ("! No saved clips", []))
+
+    def test_clicking_bar_chips_triggers_actions_with_the_mouse(self):
+        hud = fw.Hud(enabled=True)
+        if not hud.enabled:
+            self.skipTest("tkinter display not available")
+        try:
+            got = []
+            hud.on_action = got.append
+            hud._paint("Ready  |  B start / end = loop  |  C clips (5)", "#4ade80",
+                       (100, 100, 900, 600))
+            hud._root.update()
+            chips = [w for w in hud._row.winfo_children()
+                     if str(w.cget("cursor")) == "hand2"]
+            self.assertEqual([w.cget("text") for w in chips], ["B", "C"])
+            chips[0].event_generate("<Button-1>", x=2, y=2)
+            chips[1].event_generate("<Button-1>", x=2, y=2)
+            hud._root.update()
+            self.assertEqual(got, [fw.HOTKEY_A, fw.HOTKEY_PICKER])
+            hud._paint("Pick clip 1/2  |  #2  00:10 - 00:20  |  Left/Right  |  C loop  |  F full  |  A all  |  V close",
+                       "#60a5fa", (100, 100, 900, 600))
+            hud._root.update()
+            chips = [w for w in hud._row.winfo_children()
+                     if str(w.cget("cursor")) == "hand2"]
+            self.assertEqual([w.cget("text") for w in chips],
+                             ["Left", "Right", "C", "F", "A", "V"])
+            chips[0].event_generate("<Button-1>", x=2, y=2)
+            chips[2].event_generate("<Button-1>", x=2, y=2)
+            chips[3].event_generate("<Button-1>", x=2, y=2)
+            hud._root.update()
+            self.assertEqual(got[2:], [fw.HOTKEY_LEFT, fw.HOTKEY_PICKER, fw.HOTKEY_FULL])
+        finally:
+            hud.close()
 
     def test_bar_stays_visible_and_returns_after_toast(self):
         hud = self._stub()

@@ -7,7 +7,7 @@ local M = {}
 M.HELPER_STALE_SECONDS = 7
 M.MAX_CLIP_ROWS = 6
 M.HOTKEY_HELP = "B = start, B again = end + loop   |   N = save clip / next clip while playing   |   C = clips (Left/Right choose, C again loop, F full, A all)   |   M = replay loop   |   V = stop / close"
-M.INSTRUCTIONS = "Press B at the clip start and B again at the end: VLC loops that part right away. Press N to save it as clip 1, 2, 3... Press C to open your saved clips: Left/Right choose, press C again to loop the chosen clip, F plays it full once, A plays all saved clips full. While a saved clip loops or plays, press N to jump to the next saved clip at once (it wraps around); the bar counts down to the next clip when playing all. Videos that already have saved clips show the bar automatically; a new video with no clips keeps the bar hidden and its keys off until you click View > FastClip once. Keys work while VLC is the active window. Each VLC window keeps its own clips and plays only in its own window."
+M.INSTRUCTIONS = "Press B at the clip start and B again at the end: VLC loops that part right away. Press N to save it as clip 1, 2, 3... Press C to open your saved clips: Left/Right choose, press C again to loop the chosen clip, F plays it full once, A plays all saved clips full. While a saved clip loops or plays, press N to jump to the next saved clip at once (it wraps around); the bar counts down to the next clip when playing all. Videos that already have saved clips show the bar automatically; a new video with no clips keeps the bar hidden and its keys off until you click View > FastClip once. Every key on the bar is also clickable: click B, N, C, M, V, F, A or Left/Right on the bar to do the same with the mouse. Keys work while VLC is the active window. Each VLC window keeps its own clips and plays only in its own window."
 
 local active_dialog = nil
 local request_seq = 0
@@ -558,7 +558,7 @@ end
 function descriptor()
     return {
         title = "FastClip",
-        version = "1.9",
+        version = "2.0",
         author = "FastClip",
         shortdesc = "Keyboard clipping: B mark/loop, N save, C clip picker",
         capabilities = { "menu" },
