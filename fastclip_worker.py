@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -164,8 +164,8 @@ def parse_simple_kv(text: str) -> dict[str, str]:
     return values
 
 
-def read_video_hint(data_dir: Path, max_age: float = 300.0) -> str | None:
-    """Read the current video path that the VLC panel wrote when it opened.
+def read_video_hint_info(data_dir: Path, max_age: float = 300.0) -> tuple[str, int] | None:
+    """Return (video path, updated timestamp) from the panel's video hint file.
 
     VLC's old RC interface does not replay the current URI to a client that
     connects after playback already started, so the panel drops a short-lived
@@ -182,7 +182,16 @@ def read_video_hint(data_dir: Path, max_age: float = 300.0) -> str | None:
         return None
     if updated <= 0 or abs(time.time() - updated) > max_age:
         return None
-    return uri_to_path(values.get("uri", ""))
+    path = uri_to_path(values.get("uri", ""))
+    if not path:
+        return None
+    return path, updated
+
+
+def read_video_hint(data_dir: Path, max_age: float = 300.0) -> str | None:
+    """Read the current video path that the VLC panel wrote when it opened."""
+    info = read_video_hint_info(data_dir, max_age)
+    return info[0] if info else None
 
 
 def next_clip_number(clips_dir: Path, stem: str) -> int:
@@ -495,20 +504,24 @@ class RcClient:
         collected: list[str] = []
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            self.sock.settimeout(min(remaining, 0.2))
+            # wait=0 must still probe the socket once: that is how the helper
+            # notices VLC's asynchronous "new input" lines between commands.
+            self.sock.settimeout(min(max(remaining, 0.0), 0.2))
             try:
                 data = self.sock.recv(65536)
             except socket.timeout:
-                if collected:
+                if collected or remaining <= 0:
                     break
                 continue
+            except BlockingIOError:
+                break
             except OSError as exc:
                 raise RcError(str(exc)) from exc
             if not data:
                 raise RcError("VLC closed the remote-control connection")
             collected.extend(self._feed(data))
+            if remaining <= 0:
+                continue  # non-blocking: keep draining while data is ready
             if collected and remaining <= 0.05:
                 break
         return collected
@@ -791,6 +804,10 @@ class Hud:
             self._pinned_text = text
             self._pinned_color = color
 
+    def cancel_toast(self) -> None:
+        """Drop a transient message so the pinned bar shows again on next tick."""
+        self._toast_until = None
+
     def hide(self) -> None:
         if not self.enabled:
             return
@@ -957,6 +974,7 @@ class FastClipWorker:
         self.rc.on_new_input = self.on_new_input
 
         self.video_path: str | None = None
+        self._video_changed_at: float = 0.0
         self.a: int | None = None
         self.last_range: tuple[int, int] | None = None
         self.last_saved: bool = False
@@ -981,6 +999,7 @@ class FastClipWorker:
         self._last_preview_poll = 0.0
         self._last_play_poll = 0.0
         self._last_hint_check = 0.0
+        self._last_input_poll = 0.0
         self._last_request_check = 0.0
         self._request_file = data_dir / "request.ini"
         self._last_request_nonce = ""
@@ -1387,6 +1406,7 @@ class FastClipWorker:
         if path == self.video_path:
             return
         self.video_path = path
+        self._video_changed_at = time.time()
         self.a = None
         self.last_range = None
         self.last_saved = False
@@ -1404,17 +1424,30 @@ class FastClipWorker:
         self.clips = load_clips(self.clips_path)
         self.last_action = "Video: " + os.path.basename(path)
         self.message = "Ready"
+        cancel_toast = getattr(self.hud, "cancel_toast", None)
+        if cancel_toast is not None:
+            cancel_toast()
         logger.info("video: %s (%d saved clip(s) listed)", path, len(self.clips))
         self.save_state()
 
     def apply_video_hint(self) -> None:
-        """Use the panel's current-video hint when RC has not reported one yet."""
-        if self.video_path:
+        """Use the panel's current-video hint when RC has not reported one yet.
+
+        A hint written *after* the last known video change also switches the
+        video: opening View > FastClip on another video is a strong signal that
+        the old video's clips must not stay on screen.
+        """
+        info = read_video_hint_info(self.data_dir)
+        if not info:
             return
-        path = read_video_hint(self.data_dir)
-        if path:
-            logger.info("video from panel hint: %s", path)
-            self.on_new_input(path)
+        path, updated = info
+        if self.video_path:
+            if path == self.video_path:
+                return
+            if updated <= self._video_changed_at:
+                return
+        logger.info("video from panel hint: %s", path)
+        self.on_new_input(path)
 
     def _require_video(self) -> bool:
         if not self.video_path:
@@ -1835,35 +1868,44 @@ class FastClipWorker:
             if code is None:
                 self.jobs.append(job)
                 continue
+            same_video = self.video_path == job.video
             if code == 0 and job.output.is_file():
                 entry = ClipEntry(number=job.number, start=job.start, end=job.end, file=str(job.output))
-                if self.video_path == job.video and self.clips_path:
-                    self.clips = [clip for clip in self.clips if clip.number != job.number]
-                    self.clips.append(entry)
-                    self.clips.sort(key=lambda c: c.number)
-                    save_clips(self.clips_path, self.clips)
-                    if self.picker_open and self._picker_entry() is not None:
-                        self.last_action = (f"Saved clip {job.number}  |  picker: clip "
-                                            f"{self._picker_entry().number}")
-                        self._show_picker_hud()
-                self.last_action = f"Saved clip {job.number}: {job.output.name}"
-                self.message = "ok"
-                if self.video_path == job.video and self.last_range == (job.start, job.end):
-                    self.last_saved = True
-                    self.last_clip_number = job.number
-                    self.last_file = str(job.output)
-                    if self.preview_active:
-                        self._show_loop_hud()
+                # Record the clip in its own video's history even if the user
+                # already switched to another video while ffmpeg was running.
+                job_clips_path = self.clips_path if same_video else clips_file_path(self.data_dir, job.video)
+                if job.video and job_clips_path:
+                    existing = self.clips if same_video else load_clips(job_clips_path)
+                    existing = [clip for clip in existing if clip.number != job.number]
+                    existing.append(entry)
+                    existing.sort(key=lambda c: c.number)
+                    save_clips(job_clips_path, existing)
+                    if same_video:
+                        self.clips = existing
+                        if self.picker_open and self._picker_entry() is not None:
+                            self.last_action = (f"Saved clip {job.number}  |  picker: clip "
+                                                f"{self._picker_entry().number}")
+                            self._show_picker_hud()
+                if same_video:
+                    self.last_action = f"Saved clip {job.number}: {job.output.name}"
+                    self.message = "ok"
+                    if self.last_range == (job.start, job.end):
+                        self.last_saved = True
+                        self.last_clip_number = job.number
+                        self.last_file = str(job.output)
+                        if self.preview_active:
+                            self._show_loop_hud()
+                        else:
+                            self.toast(
+                                f"Saved clip {job.number}  |  {fmt_time(job.start)} - {fmt_time(job.end)}  |  {job.output.parent}",
+                                color="#4ade80",
+                            )
                     else:
                         self.toast(
                             f"Saved clip {job.number}  |  {fmt_time(job.start)} - {fmt_time(job.end)}  |  {job.output.parent}",
                             color="#4ade80",
                         )
-                else:
-                    self.toast(
-                        f"Saved clip {job.number}  |  {fmt_time(job.start)} - {fmt_time(job.end)}  |  {job.output.parent}",
-                        color="#4ade80",
-                    )
+                    self.save_state()
                 logger.info("clip %s saved: %s", job.number, job.output)
             else:
                 detail = ""
@@ -1871,11 +1913,12 @@ class FastClipWorker:
                     detail = job.log_path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1]
                 except Exception:
                     pass
-                self.last_action = f"Clip {job.number} failed"
-                self.message = detail[:240] or f"ffmpeg exited with code {code}"
-                self.toast(f"Clip {job.number} failed - see fastclip.log", color="#f87171")
-                logger.error("clip %s failed (code %s): %s", job.number, code, self.message)
-            self.save_state()
+                if same_video:
+                    self.last_action = f"Clip {job.number} failed"
+                    self.message = detail[:240] or f"ffmpeg exited with code {code}"
+                    self.toast(f"Clip {job.number} failed - see fastclip.log", color="#f87171")
+                    self.save_state()
+                logger.error("clip %s failed (code %s): %s", job.number, code, detail[:240])
 
     def tick(self) -> None:
         now = time.monotonic()
@@ -1911,7 +1954,18 @@ class FastClipWorker:
                     self.clip_play_time = current
                     if current >= entry.end:
                         self._advance_clip_play(current)
-        if not self.video_path and now - self._last_hint_check >= 0.4:
+        if now - self._last_input_poll >= 1.0:
+            self._last_input_poll = now
+            # VLC echoes the current `new input:` line for `status`. Polling it
+            # once a second guarantees a new video is noticed even if the
+            # asynchronous event was missed while the helper was idle.
+            status = getattr(self.rc, "status", None)
+            if status is not None:
+                try:
+                    status()
+                except RcError:
+                    pass
+        if now - self._last_hint_check >= 0.5:
             self._last_hint_check = now
             self.apply_video_hint()
         if now - self._last_heartbeat >= 2.0:

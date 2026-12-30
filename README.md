@@ -50,6 +50,16 @@ Saved clips are written beside the video in a `Clips` folder, named:
   the nearest keyframe, and kept in the source container/extension.
 - Numbering checks files already in the folder and continues after the highest
   number. A failed save can be retried with **N** without skipping a number.
+- **Every video has its own clip list.** The saved-clip history is keyed by the
+  video's full path (`%LOCALAPPDATA%\FastClip\clips-<hash>.tsv`), so opening a
+  different video in VLC immediately reloads the list for that video and clears
+  any loop, picker or selection from the previous one. A new video with no
+  saved clips shows `Ready  |  B start / end = loop  |  C clips` (no old clips).
+- The installer also switches VLC to a single instance (`one-instance=1`,
+  `one-instance-when-started-from-file=1`, `playlist-enqueue=0`): double-clicking
+  another video plays it in the same FastClip-enabled VLC window. Without that,
+  Windows would open a second VLC process that FastClip cannot control. Quit
+  VLC fully once (Ctrl+Q) and reopen it after installing for this to apply.
 
 ## VLC panel
 

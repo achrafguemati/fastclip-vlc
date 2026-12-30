@@ -455,7 +455,7 @@ end
 function descriptor()
     return {
         title = "FastClip",
-        version = "1.5",
+        version = "1.6",
         author = "FastClip",
         shortdesc = "Keyboard clipping: B mark/loop, N save, C clip picker",
         capabilities = { "menu" },

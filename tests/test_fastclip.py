@@ -52,6 +52,15 @@ class FakeRc:
         self.paused = False
         return True
 
+    def status(self):
+        self.status_calls = getattr(self, "status_calls", 0) + 1
+        path = getattr(self, "status_new_input", None)
+        if path:
+            self.status_new_input = None
+            if self.on_new_input:
+                self.on_new_input(path)
+        return ""
+
 
 class FakeHud:
     def __init__(self):
@@ -68,6 +77,9 @@ class FakeHud:
 
     def tick(self):
         self.ticks += 1
+
+    def cancel_toast(self):
+        self.toasts_cancelled = getattr(self, "toasts_cancelled", 0) + 1
 
     def hide(self):
         self.hidden += 1
@@ -359,6 +371,30 @@ class RcClientTests(unittest.TestCase):
                     closed = True
                     break
             self.assertTrue(closed, "client should notice VLC closed the connection")
+        finally:
+            client.close()
+            server.close_client = True
+            server.join(timeout=2)
+
+    def test_rc_pump_zero_reads_queued_new_input_without_blocking(self):
+        server = FakeRcServer()
+        server.start()
+        events = []
+        client = fw.RcClient("127.0.0.1", server.port, timeout=0.5)
+        client.on_new_input = events.append
+        try:
+            self.assertTrue(client.connect(attempts=2))
+            self.assertTrue(server.ready.wait(2))
+            server.trigger_new_input = True
+            deadline = time.monotonic() + 2
+            while len(events) < 2 and time.monotonic() < deadline:
+                client.pump(0.0)
+                time.sleep(0.02)
+            self.assertIn(r"D:\Other\Clip Two.mkv", events)
+            # pump(0.0) must be a quick non-blocking probe.
+            started = time.monotonic()
+            client.pump(0.0)
+            self.assertLess(time.monotonic() - started, 0.25)
         finally:
             client.close()
             server.close_client = True
@@ -1315,6 +1351,155 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.clip_play_mode, "")
         self.assertIsNone(worker.clip_play_time)
 
+    def test_new_input_loads_each_videos_own_clips_and_resets_old_state(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        v1 = tmp / "one.mp4"
+        v2 = tmp / "two.mp4"
+        v3 = tmp / "three.mp4"
+        fw.save_clips(fw.clips_file_path(data, str(v1)), [
+            fw.ClipEntry(1, 5, 15, str(tmp / "Clips" / "one - clip 1.mp4")),
+            fw.ClipEntry(2, 20, 30, str(tmp / "Clips" / "one - clip 2.mp4")),
+        ])
+        fw.save_clips(fw.clips_file_path(data, str(v2)), [
+            fw.ClipEntry(1, 100, 110, str(tmp / "Clips" / "two - clip 1.mp4")),
+        ])
+
+        worker.on_new_input(str(v1))
+        self.assertEqual([c.number for c in worker.clips], [1, 2])
+        worker.tick()
+        self.assertIn("C clips (2)", hud.last_bar["text"])
+
+        # Loop clip 2 on video 1, then VLC reports a new video (new input).
+        worker.handle_picker_next()   # opens on newest (#2)
+        worker.handle_picker_next()   # loops it
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_clip_number, 2)
+        cancelled_before = getattr(hud, "toasts_cancelled", 0)
+
+        worker.on_new_input(str(v2))
+        self.assertFalse(worker.preview_active)
+        self.assertEqual([c.number for c in worker.clips], [1])
+        self.assertEqual((worker.clips[0].start, worker.clips[0].end), (100, 110))
+        self.assertIsNone(worker.last_range)
+        self.assertIsNone(worker.last_clip_number)
+        self.assertFalse(worker.last_saved)
+        self.assertIsNone(worker.a)
+        self.assertEqual(worker.snapshot()["video"], str(v2))
+        self.assertEqual(worker.snapshot()["clips_file"],
+                         str(fw.clips_file_path(data, str(v2))))
+        self.assertGreaterEqual(getattr(hud, "toasts_cancelled", 0), cancelled_before + 1)
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (1)")
+        self.assertNotIn("Clip 2", hud.last_bar["text"])
+
+        # A brand new video with no history shows no clips at all.
+        worker.on_new_input(str(v3))
+        self.assertEqual(worker.clips, [])
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips")
+        self.assertEqual(worker.snapshot()["clips_file"],
+                         str(fw.clips_file_path(data, str(v3))))
+
+    def test_panel_hint_switches_video_only_when_newer_than_last_change(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        old_path = r"C:\Videos\Old.mp4"
+        new_path = r"C:\Videos\New.mp4"
+        fw.save_clips(fw.clips_file_path(data, old_path), [
+            fw.ClipEntry(1, 10, 20, r"C:\Clips\Old - clip 1.mp4"),
+        ])
+        worker.on_new_input(old_path)
+        self.assertEqual(len(worker.clips), 1)
+
+        # A hint written at (or before) the same second as the last video
+        # change must not override what VLC's remote control reported.
+        now = int(time.time())
+        (data / "video_hint.ini").write_text(
+            "uri=file:///C:/Videos/New.mp4\nupdated=" + str(now) + "\n", encoding="utf-8")
+        worker.apply_video_hint()
+        self.assertEqual(worker.video_path, old_path)
+
+        # A hint written later (panel opened on the new video) switches over
+        # and loads that video's own (empty) clip list.
+        later = now + 10
+        with mock.patch.object(fw.time, "time", return_value=float(later)):
+            (data / "video_hint.ini").write_text(
+                "uri=file:///C:/Videos/New.mp4\nupdated=" + str(later) + "\n", encoding="utf-8")
+            worker.apply_video_hint()
+        self.assertEqual(worker.video_path, new_path)
+        self.assertEqual(worker.clips, [])
+        self.assertIsNone(worker.last_range)
+
+    def test_tick_polls_panel_hint_even_when_video_is_known(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        worker.on_new_input(r"C:\Videos\Old.mp4")
+        worker._last_hint_check = 0.0
+        now = int(time.time()) + 20
+        with mock.patch.object(fw.time, "time", return_value=float(now)):
+            (data / "video_hint.ini").write_text(
+                "uri=file:///C:/Videos/New.mp4\nupdated=" + str(now) + "\n", encoding="utf-8")
+            worker.tick()
+        self.assertEqual(worker.video_path, r"C:\Videos\New.mp4")
+
+    def test_tick_polls_vlc_status_and_switches_video_when_input_changes(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        v1 = tmp / "one.mp4"
+        v2 = tmp / "two.mp4"
+        fw.save_clips(fw.clips_file_path(data, str(v1)), [
+            fw.ClipEntry(1, 5, 15, str(tmp / "Clips" / "one - clip 1.mp4")),
+        ])
+        fw.save_clips(fw.clips_file_path(data, str(v2)), [
+            fw.ClipEntry(1, 50, 60, str(tmp / "Clips" / "two - clip 1.mp4")),
+            fw.ClipEntry(2, 70, 80, str(tmp / "Clips" / "two - clip 2.mp4")),
+        ])
+        worker.on_new_input(str(v1))
+        worker.tick()
+        self.assertIn("C clips (1)", hud.last_bar["text"])
+
+        # VLC switches to video 2 while the helper is idle; the periodic
+        # `status` poll must pick it up and load video 2's own clips.
+        rc.status_new_input = str(v2)
+        worker._last_input_poll = 0.0
+        worker.tick()
+        self.assertGreaterEqual(rc.status_calls, 1)
+        self.assertEqual(worker.video_path, str(v2))
+        self.assertEqual([(c.number, c.start, c.end) for c in worker.clips],
+                         [(1, 50, 60), (2, 70, 80)])
+        self.assertIn("C clips (2)", hud.last_bar["text"])
+        self.assertEqual(worker.snapshot()["video"], str(v2))
+
+    def test_save_job_finishing_after_video_switch_keeps_own_history_and_no_toast(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        v1 = tmp / "Holiday.mkv"
+        v2 = tmp / "Other.mkv"
+        worker.on_new_input(str(v1))
+        rc.now = 10
+        worker.handle_mark()
+        rc.now = 25
+        worker.handle_mark()
+        self._save(worker)
+        self.assertEqual(len(worker.jobs), 1)
+
+        # Switch to a different video before ffmpeg finishes.
+        worker.on_new_input(str(v2))
+        self.assertEqual(worker.clips, [])
+        shows_before = len(hud.shows)
+        worker.tick()  # FakePopen completes now
+
+        # No old-video toast over the new video, and the new video stays empty.
+        self.assertEqual(len(hud.shows), shows_before)
+        self.assertEqual(worker.clips, [])
+        self.assertFalse(worker.last_saved)
+        # The clip is still recorded in video 1's own history file.
+        saved = fw.load_clips(fw.clips_file_path(data, str(v1)))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual((saved[0].start, saved[0].end), (10, 25))
+        self.assertEqual(fw.load_clips(fw.clips_file_path(data, str(v2))), [])
+
     def test_stop_flag_and_quit_state_files(self):
         tmp = Path(tempfile.mkdtemp())
         fw.write_quit_state(tmp, "stopped", "Stopped from the VLC panel")
@@ -1454,7 +1639,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "1.5")
+        self.assertEqual(desc.version, "1.6")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -1864,6 +2049,19 @@ class HudStateTests(unittest.TestCase):
             hud.tick()
         self.assertFalse(hud._showing)
         self.assertEqual(hud.withdrawn, 1)
+
+    def test_cancel_toast_returns_to_pinned_bar(self):
+        hud = self._stub()
+        hud.set_bar("Ready  |  B start / end = loop  |  C clips", "#4ade80")
+        with mock.patch.object(fw.time, "monotonic", return_value=5000.0):
+            hud.tick()
+        with mock.patch.object(fw.time, "monotonic", return_value=5001.0):
+            hud.show("Clip 5 saved  |  old video", color="#4ade80", duration=2.8)
+        self.assertEqual(hud.paints[-1][0], "Clip 5 saved  |  old video")
+        hud.cancel_toast()
+        with mock.patch.object(fw.time, "monotonic", return_value=5001.1):
+            hud.tick()
+        self.assertEqual(hud.paints[-1][0], "Ready  |  B start / end = loop  |  C clips")
 
     def test_sticky_show_without_vlc_in_front_waits_for_focus(self):
         hud = self._stub(rect=None)

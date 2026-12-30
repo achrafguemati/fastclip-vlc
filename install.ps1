@@ -78,6 +78,23 @@ if (Test-Path $vlcrc) {
         if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += $newline }
         $text += 'rc-quiet=1' + $newline
     }
+    # One VLC instance only: a new video opened from Explorer plays in the
+    # existing (FastClip-controlled) VLC window instead of a second VLC that
+    # has no remote control and would keep showing the old video's clips.
+    foreach ($pair in @(
+        @('one-instance', '1'),
+        @('one-instance-when-started-from-file', '1'),
+        @('playlist-enqueue', '0')
+    )) {
+        $key = $pair[0]; $val = $pair[1]
+        $pattern = '(?m)^' + [regex]::Escape($key) + '='
+        if ($text -match $pattern) {
+            $text = [regex]::Replace($text, $pattern + '[^\r\n]*', $key + '=' + $val)
+        } else {
+            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += $newline }
+            $text += $key + '=' + $val + $newline
+        }
+    }
 
     if ($text -ne $original) {
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
