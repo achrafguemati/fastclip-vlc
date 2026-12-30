@@ -43,15 +43,16 @@ automatically.
   to its normal state by itself; entering another saved clip shows that clip
   number instead.
 
-- **Mouse transport row under the bar.** Directly below the main bar sits a
-  mouse-only row of controls:
-  `[?10s] [?5s] [?3s] [?1s] [?/?] [+1s] [+3s] [+5s] [+10s] | [Slower] 1.00x [Faster] [1x]`.
+- **Mouse transport bar (shows on hover).** A separate mouse-only bar appears
+  just below the clip bar while the mouse hovers the clip bar, and hides when
+  the mouse leaves it. It sits apart from the clip bar and contains:
+  `[-10s] [-5s] [-3s] [-1s] [Play/Pause] [+1s] [+3s] [+5s] [+10s] | [Slower] 1.00x [Faster] [1x]`.
   Clicking a time button jumps VLC forward or back by that many seconds
   (clamped to the video); the middle button toggles play/pause. **Slower** and
   **Faster** halve/double the playback speed, **1x** resets it, and the current
-  speed is shown between them. Click **?3s** to loop the last 3 seconds again
-  and again until you click **?3s** again; the button stays purple while that
-  loop is on, and other seeks or clip actions leave it. This row is mouse-only
+  speed is shown between them. Click **-3s** to loop the last 3 seconds again
+  and again until you click **-3s** again; the button stays purple while that
+  loop is on, and other seeks or clip actions leave it. This bar is mouse-only
   and never takes focus away from VLC.
 
 - **Frame stepping (A / E), not shown on the bar.** Press **E** as usual in VLC

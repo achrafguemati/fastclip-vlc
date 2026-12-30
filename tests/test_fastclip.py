@@ -2569,7 +2569,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.6")
+        self.assertEqual(desc.version, "2.6.1")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2592,7 +2592,7 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("frame stepping is never shown on the bar", g.FastClip.INSTRUCTIONS)
         self.assertIn("move that edge by 1 second", g.FastClip.INSTRUCTIONS)
         self.assertIn("VLC jumps to the new edge paused and the loop stays armed", g.FastClip.INSTRUCTIONS)
-        self.assertIn("second row of mouse buttons", g.FastClip.INSTRUCTIONS)
+        self.assertIn("separate mouse-only bar appears when you hover the clip bar", g.FastClip.INSTRUCTIONS)
         self.assertIn("loop the last 3 seconds again and again until you click -3s again",
                       g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
@@ -3036,16 +3036,16 @@ class HudStateTests(unittest.TestCase):
 
             children = list(walk(hud._row))
             stepper_labels = [w for w in children if str(w.cget("cursor")) == "hand2"
-                              and w.cget("text") in ("+", "−")]
+                              and w.cget("text") in ("+", "-")]
             self.assertEqual([w.cget("text") for w in stepper_labels],
-                             ["−", "+", "−", "+"])
+                             ["-", "+", "-", "+"])
             frames = [w for w in hud._row.winfo_children()
                       if w.winfo_class() == "Frame"]
             self.assertEqual(len(frames), 2)
             self.assertEqual([c.cget("text") for c in frames[0].winfo_children()],
-                             ["−", "+"])
+                             ["-", "+"])
             self.assertEqual([c.cget("text") for c in frames[1].winfo_children()],
-                             ["−", "+"])
+                             ["-", "+"])
             # Horizontal pairs: both buttons sit side by side on one row.
             for frame in frames:
                 for button in frame.winfo_children():
@@ -3064,7 +3064,7 @@ class HudStateTests(unittest.TestCase):
             self.assertIn("16:45 - 17:12", order[2])
             self.assertEqual(order[3], "STEP")
             chips = [w for w in children if str(w.cget("cursor")) == "hand2"
-                     and w.cget("text") not in ("+", "−")]
+                     and w.cget("text") not in ("+", "-")]
             self.assertEqual([w.cget("text") for w in chips], ["N", "V", "B"])
             for label in stepper_labels:
                 label.event_generate("<Button-1>", x=2, y=2)
@@ -3074,26 +3074,49 @@ class HudStateTests(unittest.TestCase):
         finally:
             hud.close()
 
-    def test_transport_bar_renders_below_main_row_and_clicks(self):
+    def test_transport_bar_is_separate_and_shows_on_hover(self):
         hud = fw.Hud(enabled=True)
         if not hud.enabled:
             self.skipTest("tkinter display not available")
         try:
             got = []
             hud.on_action = got.append
-            hud._paint("Ready  |  B start / end = loop  |  C clips (5)", "#4ade80",
-                       (100, 100, 1200, 700))
+            text = "Ready  |  B start / end = loop  |  C clips (5)"
+            hud.set_bar(text, "#4ade80")
+            hud._paint(text, "#4ade80", (100, 100, 1200, 700))
             hud._root.update()
             transport = hud._transport
-            self.assertEqual(hud._transport.master, hud._body)
-            self.assertIn(hud._row.master, (hud._body,))
-            self.assertEqual(str(transport.pack_info().get("side")), "top")
-            self.assertGreaterEqual(transport.winfo_y(), hud._row.winfo_y()
-                                    + hud._row.winfo_reqheight())
+            self.assertIsNot(hud._transport_overlay, hud._overlay)
+            self.assertIs(hud._transport_overlay.master, hud._root)
+            self.assertNotIn(transport, hud._body.winfo_children())
+            self.assertFalse(hud._transport_showing)
+            self.assertEqual(str(hud._transport_overlay.state()), "withdrawn")
+
+            main = hud._window_bounds(hud._overlay)
+            hud._update_transport_hover((main[0] + 3, main[1] + 3), 10.0)
+            hud._root.update()
+            self.assertTrue(hud._transport_showing)
+            self.assertEqual(str(hud._transport_overlay.state()), "normal")
+            tb = hud._window_bounds(hud._transport_overlay)
+            self.assertGreaterEqual(tb[1], main[3] + 1,
+                                    "transport bar should sit apart below the clip bar")
+
+            # Hovering the transport bar itself keeps it open.
+            hud._update_transport_hover(((tb[0] + tb[2]) // 2, (tb[1] + tb[3]) // 2), 11.0)
+            self.assertTrue(hud._transport_showing)
+            # Leaving both bars hides it after the short grace delay.
+            hud._update_transport_hover((0, 0), 12.0)
+            self.assertTrue(hud._transport_showing)
+            hud._update_transport_hover((0, 0), 13.0)
+            self.assertFalse(hud._transport_showing)
+            self.assertEqual(str(hud._transport_overlay.state()), "withdrawn")
+
+            hud._update_transport_hover((main[0] + 3, main[1] + 3), 14.0)
+            hud._root.update()
             buttons = [w for w in transport.winfo_children()
                        if str(w.cget("cursor")) == "hand2"]
             self.assertEqual([w.cget("text") for w in buttons],
-                             ["?10s", "?5s", "?3s", "?1s", "?",
+                             ["-10s", "-5s", "-3s", "-1s", "Pause",
                               "+1s", "+3s", "+5s", "+10s",
                               "Slower", "Faster", "1x"])
             self.assertEqual([w.cget("text") for w in transport.winfo_children()
@@ -3111,19 +3134,24 @@ class HudStateTests(unittest.TestCase):
             ])
             play = hud._transport_buttons[fw.HOTKEY_PLAY_PAUSE]
             loop3 = hud._transport_buttons[fw.HOTKEY_LOOP_BACK_3]
-            self.assertEqual(play.cget("text"), "?")
+            self.assertEqual(play.cget("text"), "Pause")
             self.assertEqual(hud._rate_label.cget("text"), "1.00x")
             self.assertEqual(loop3.cget("bg"), "#334155")
             hud.set_transport(paused=True, rate=1.5, loop=True)
             hud._root.update()
-            self.assertEqual(play.cget("text"), "?")
+            self.assertEqual(play.cget("text"), "Play")
             self.assertEqual(hud._rate_label.cget("text"), "1.50x")
             self.assertEqual(loop3.cget("bg"), "#a855f7")
             hud.set_transport(paused=False, rate=1.0, loop=False)
             hud._root.update()
-            self.assertEqual(play.cget("text"), "?")
+            self.assertEqual(play.cget("text"), "Pause")
             self.assertEqual(hud._rate_label.cget("text"), "1.00x")
             self.assertEqual(loop3.cget("bg"), "#334155")
+            # A toast hides the transport bar.
+            hud._update_transport_hover((main[0] + 3, main[1] + 3), 15.0)
+            self.assertTrue(hud._transport_showing)
+            hud.show("Saved clip 1", "#4ade80", sticky=False)
+            self.assertFalse(hud._transport_showing)
         finally:
             hud.close()
 

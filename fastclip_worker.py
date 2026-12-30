@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -1064,11 +1064,16 @@ class Hud:
         self._accent = None
         self._status_label = None
         self._hint_label = None
+        self._transport_overlay = None
+        self._transport_frame = None
+        self._transport = None
         self._transport_buttons: dict[int, object] = {}
         self._transport_paused = False
         self._transport_rate = 1.0
         self._transport_loop = False
         self._transport_state = None
+        self._transport_showing = False
+        self._transport_hide_at: float | None = None
         if not enabled:
             return
         try:
@@ -1094,8 +1099,6 @@ class Hud:
             body.pack(side="left", fill="both", expand=True)
             row = tk.Frame(body, bg="#0b0f17")
             row.pack(side="top", anchor="center")
-            transport = tk.Frame(body, bg="#0b0f17")
-            transport.pack(side="top", anchor="center", pady=(3, 0))
             overlay.update_idletasks()
             self._root = root
             self._overlay = overlay
@@ -1103,10 +1106,31 @@ class Hud:
             self._accent = accent
             self._body = body
             self._row = row
-            self._transport = transport
             self._status_label = None
             self._hint_label = None
+            # The transport controls live in their own separate, hidden bar
+            # that appears only while the mouse hovers the clip bar.
+            transport_overlay = tk.Toplevel(root)
+            transport_overlay.withdraw()
+            transport_overlay.overrideredirect(True)
+            transport_overlay.attributes("-topmost", True)
+            try:
+                transport_overlay.attributes("-alpha", 0.88)
+            except tk.TclError:
+                pass
+            transport_frame = tk.Frame(transport_overlay, bg="#0b0f17",
+                                       padx=11, pady=4,
+                                       highlightthickness=1,
+                                       highlightbackground="#334155")
+            transport_frame.pack(fill="both", expand=True)
+            transport_row = tk.Frame(transport_frame, bg="#0b0f17")
+            transport_row.pack(side="top", anchor="center")
+            self._transport_overlay = transport_overlay
+            self._transport_frame = transport_frame
+            self._transport = transport_row
             self._build_transport()
+            transport_overlay.update_idletasks()
+            self._transport_hwnd = int(transport_overlay.winfo_id())
             overlay.update_idletasks()
             self._overlay_hwnd = int(overlay.winfo_id())
             self._apply_noactivate()
@@ -1115,12 +1139,16 @@ class Hud:
             logger.exception("HUD unavailable")
             self.enabled = False
 
-    def _apply_noactivate(self) -> None:
+    def _apply_noactivate(self, overlay=None) -> None:
         if not self.enabled:
             return
+        target = overlay if overlay is not None else self._overlay
+        if target is None:
+            return
         try:
-            hwnd = user32.GetAncestor(self._overlay.winfo_id(), GA_ROOT) or self._overlay.winfo_id()
-            self._overlay_hwnd = int(hwnd)
+            hwnd = user32.GetAncestor(target.winfo_id(), GA_ROOT) or target.winfo_id()
+            if target is self._overlay:
+                self._overlay_hwnd = int(hwnd)
             ex_style = user32.GetWindowLongPtrW(hwnd, HUD_GWL_EXSTYLE)
             # Keep VLC focused (NOACTIVATE) but accept mouse clicks on the
             # key chips (no WS_EX_TRANSPARENT).
@@ -1181,7 +1209,7 @@ class Hud:
         box = tk.Frame(self._row, bg="#0b0f17")
         box.pack(side="left", padx=5)
         # Both pairs read [-] [+]: minus first, plus second.
-        for symbol, action in (("−", minus_id), ("+", plus_id)):
+        for symbol, action in (("-", minus_id), ("+", plus_id)):
             btn = tk.Label(box, text=symbol, fg="#f8fafc", bg="#334155",
                            font=("Segoe UI", 9, "bold"), anchor="center",
                            padx=5, pady=0, cursor="hand2")
@@ -1206,12 +1234,11 @@ class Hud:
             return btn
 
         for ident, text in (
-            (HOTKEY_SEEK_M10, "?10s"), (HOTKEY_SEEK_M5, "?5s"),
-            (HOTKEY_LOOP_BACK_3, "?3s"), (HOTKEY_SEEK_M1, "?1s"),
+            (HOTKEY_SEEK_M10, "-10s"), (HOTKEY_SEEK_M5, "-5s"),
+            (HOTKEY_LOOP_BACK_3, "-3s"), (HOTKEY_SEEK_M1, "-1s"),
         ):
             add_button(ident, text)
-        self._transport_play = add_button(HOTKEY_PLAY_PAUSE, "?",
-                                          ("Segoe UI Symbol", 9, "bold"),
+        self._transport_play = add_button(HOTKEY_PLAY_PAUSE, "Pause",
                                           padx=(8, 2))
         for idx, (ident, text) in enumerate((
             (HOTKEY_SEEK_P1, "+1s"), (HOTKEY_SEEK_P3, "+3s"),
@@ -1228,6 +1255,97 @@ class Hud:
         self._rate_label.pack(side="left")
         add_button(HOTKEY_SPEED_FASTER, "Faster")
         add_button(HOTKEY_SPEED_NORMAL, "1x")
+
+    def _window_bounds(self, win) -> tuple[int, int, int, int]:
+        win.update_idletasks()
+        left = int(win.winfo_rootx())
+        top = int(win.winfo_rooty())
+        return (left, top, left + int(win.winfo_width()),
+                top + int(win.winfo_height()))
+
+    @staticmethod
+    def _point_in_bounds(pointer: tuple[int, int],
+                         bounds: tuple[int, int, int, int]) -> bool:
+        px, py = pointer
+        left, top, right, bottom = bounds
+        return left <= px < right and top <= py < bottom
+
+    def _position_transport(self) -> None:
+        """Center the separate transport bar just below the clip bar."""
+        overlay = getattr(self, "_transport_overlay", None)
+        frame = getattr(self, "_transport_frame", None)
+        if overlay is None or frame is None:
+            return
+        self._transport_overlay.update_idletasks()
+        self._transport_frame.update_idletasks()
+        width = max(120, self._transport_frame.winfo_reqwidth() + 2)
+        height = max(28, self._transport_frame.winfo_reqheight() + 2)
+        left, top, right, bottom = self._window_bounds(self._overlay)
+        sw = self._root.winfo_screenwidth()
+        sh = self._root.winfo_screenheight()
+        x = left + max(0, ((right - left) - width) // 2)
+        y = bottom + 6
+        x = max(0, min(x, sw - width))
+        y = max(0, min(y, sh - height))
+        self._transport_overlay.geometry(f"{width}x{height}+{x}+{y}")
+        self._transport_overlay.update_idletasks()
+
+    def _show_transport(self) -> None:
+        if getattr(self, "_transport_overlay", None) is None:
+            return
+        self._position_transport()
+        self._transport_overlay.deiconify()
+        self._apply_noactivate(self._transport_overlay)
+        try:
+            self._transport_overlay.lift()
+            self._transport_overlay.attributes("-topmost", True)
+        except Exception:
+            logger.debug("transport lift failed", exc_info=True)
+        self._transport_showing = True
+        self._transport_hide_at = None
+
+    def _hide_transport(self) -> None:
+        if getattr(self, "_transport_overlay", None) is None:
+            return
+        self._transport_hide_at = None
+        if self._transport_showing:
+            try:
+                self._transport_overlay.withdraw()
+            except Exception:
+                logger.debug("transport withdraw failed", exc_info=True)
+        self._transport_showing = False
+
+    def _update_transport_hover(self, pointer: tuple[int, int] | None = None,
+                                now: float | None = None) -> None:
+        """Show the separate transport bar only while hovering the clip bar."""
+        if getattr(self, "_transport_overlay", None) is None:
+            return
+        if now is None:
+            now = time.monotonic()
+        if not self.enabled or not self._showing or not self.is_sticky():
+            self._hide_transport()
+            return
+        if pointer is None:
+            pointer = self._root.winfo_pointerxy()
+        try:
+            over_main = self._point_in_bounds(pointer, self._window_bounds(self._overlay))
+            over_transport = (self._transport_showing
+                              and self._point_in_bounds(
+                                  pointer, self._window_bounds(self._transport_overlay)))
+        except Exception:
+            self._hide_transport()
+            return
+        if over_main:
+            if not self._transport_showing:
+                self._show_transport()
+            self._transport_hide_at = None
+        elif over_transport:
+            self._transport_hide_at = None
+        elif self._transport_showing:
+            if self._transport_hide_at is None:
+                self._transport_hide_at = now + 0.35
+            elif now >= self._transport_hide_at:
+                self._hide_transport()
 
     def _paint(self, text: str, color: str,
                rect: tuple[int, int, int, int] | None) -> None:
@@ -1263,6 +1381,8 @@ class Hud:
             lbl.pack(side="left")
         self._accent.config(bg=color)
         self._reposition(rect)
+        if self._transport_showing:
+            self._position_transport()
         self._overlay.deiconify()
         self._apply_noactivate()
         self._overlay.lift()
@@ -1274,6 +1394,7 @@ class Hud:
         self._rendered_rect = rect
 
     def _withdraw(self) -> None:
+        self._hide_transport()
         if self._showing:
             try:
                 self._overlay.withdraw()
@@ -1303,6 +1424,7 @@ class Hud:
                 else:
                     self._withdraw()
             else:
+                self._hide_transport()
                 self._toast_until = now + duration
                 self._paint(text, color, rect)
         except Exception:
@@ -1339,11 +1461,13 @@ class Hud:
             return
         self._transport_state = state
         try:
-            self._transport_play.config(text="?" if self._transport_paused else "?")
+            self._transport_play.config(text="Play" if self._transport_paused else "Pause")
             self._rate_label.config(text=f"{self._transport_rate:.2f}x")
             loop_btn = self._transport_buttons.get(HOTKEY_LOOP_BACK_3)
             if loop_btn is not None:
                 loop_btn.config(bg="#a855f7" if self._transport_loop else "#334155")
+            if self._transport_showing:
+                self._position_transport()
         except Exception:
             logger.debug("transport update failed", exc_info=True)
 
@@ -1377,6 +1501,7 @@ class Hud:
             rect = self._cached_rect
             toast = self._toast_until is not None and now < self._toast_until
             if toast:
+                self._hide_transport()
                 if rect is not None and self._showing and self._rendered_rect != rect:
                     self._reposition(rect)
                     self._rendered_rect = rect
@@ -1389,7 +1514,10 @@ class Hud:
                     self._paint(self._pinned_text, self._pinned_color, rect)
                 elif self._rendered_rect != rect:
                     self._reposition(rect)
+                    if self._transport_showing:
+                        self._position_transport()
                     self._rendered_rect = rect
+                self._update_transport_hover(now=now)
             elif self._showing:
                 self._withdraw()
         except Exception:
