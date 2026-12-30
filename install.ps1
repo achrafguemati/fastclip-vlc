@@ -78,13 +78,13 @@ if (Test-Path $vlcrc) {
         if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += $newline }
         $text += 'rc-quiet=1' + $newline
     }
-    # One VLC instance only: a new video opened from Explorer plays in the
-    # existing (FastClip-controlled) VLC window instead of a second VLC that
-    # has no remote control and would keep showing the old video's clips.
+    # Allow several VLC windows at the same time. FastClip 1.8 gives every
+    # VLC window its own control port and controls only the focused window,
+    # so multiple videos can play side by side.
     foreach ($pair in @(
-        @('one-instance', '1'),
-        @('one-instance-when-started-from-file', '1'),
-        @('playlist-enqueue', '0')
+        @('one-instance', '0'),
+        @('one-instance-when-started-from-file', '0'),
+        @('playlist-enqueue', '1')
     )) {
         $key = $pair[0]; $val = $pair[1]
         $pattern = '(?m)^' + [regex]::Escape($key) + '='

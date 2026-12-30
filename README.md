@@ -60,19 +60,17 @@ Saved clips are written beside the video in a `Clips` folder, named:
   and turn the keys back on; its saved clips load at the same time (so a video
   you clipped earlier gets its clip list back as soon as you open the panel on
   it). Until then VLC keeps its normal keyboard behaviour.
-'- The installer also switches VLC to a single instance (`one-instance=1`,
-  `one-instance-when-started-from-file=1`, `playlist-enqueue=0`): double-clicking
-  another video plays it in the same FastClip-enabled VLC window. Without that,
-  Windows would open a second VLC process that FastClip cannot control. Quit
-  VLC fully once (Ctrl+Q) and reopen it after installing for this to apply.
-- **Multiple VLC windows work side by side.** Each VLC window gets its own local
-  control port (`rc-host=127.0.0.1:0`), and FastClip follows the VLC window you
-  are focused on. Every window has its own video, its own clip list, and its own
-  playback: pressing B/C/N while a window is focused controls only that window.
-  Click **View > FastClip** once in each VLC window to start FastClip there;
-  switching to a window that was already started brings its bar and keys back.
-  Quit every VLC window once (Ctrl+Q) and reopen them after updating so each
-  window picks up its own port.
+'- **Multiple VLC windows play side by side.** The installer leaves VLC multi-instance
+  enabled (`one-instance=0`, `one-instance-when-started-from-file=0`,
+  `playlist-enqueue=1`), so opening another video from Explorer starts another
+  VLC window instead of replacing the current one. Each VLC window gets its own
+  local control port (`rc-host=127.0.0.1:0`), and FastClip follows the VLC window
+  you are focused on. Every window has its own video, its own clip list, and its
+  own playback: pressing B/C/N while a window is focused controls only that
+  window. Click **View > FastClip** once in each VLC window to start FastClip
+  there; switching to a window that was already started brings its bar and keys
+  back. Quit every VLC window once (Ctrl+Q) and reopen them after updating so
+  each window picks up its own port.
 
 ## VLC panel
 
