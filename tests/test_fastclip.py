@@ -2827,12 +2827,12 @@ class HudStateTests(unittest.TestCase):
             stepper_labels = [w for w in children if str(w.cget("cursor")) == "hand2"
                               and w.cget("text") in ("+", "−")]
             self.assertEqual([w.cget("text") for w in stepper_labels],
-                             ["+", "−", "−", "+"])
+                             ["−", "+", "−", "+"])
             frames = [w for w in hud._row.winfo_children()
                       if w.winfo_class() == "Frame"]
             self.assertEqual(len(frames), 2)
             self.assertEqual([c.cget("text") for c in frames[0].winfo_children()],
-                             ["+", "−"])
+                             ["−", "+"])
             self.assertEqual([c.cget("text") for c in frames[1].winfo_children()],
                              ["−", "+"])
             # Horizontal pairs: both buttons sit side by side on one row.
@@ -2858,7 +2858,7 @@ class HudStateTests(unittest.TestCase):
             for label in stepper_labels:
                 label.event_generate("<Button-1>", x=2, y=2)
             hud._root.update()
-            self.assertEqual(got, [fw.HOTKEY_START_PLUS, fw.HOTKEY_START_MINUS,
+            self.assertEqual(got, [fw.HOTKEY_START_MINUS, fw.HOTKEY_START_PLUS,
                                    fw.HOTKEY_END_MINUS, fw.HOTKEY_END_PLUS])
         finally:
             hud.close()

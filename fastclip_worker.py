@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -1109,12 +1109,8 @@ class Hud:
         plus_id, minus_id = STEPPER_ACTIONS[marker]
         box = tk.Frame(self._row, bg="#0b0f17")
         box.pack(side="left", padx=5)
-        if marker == STEP_START:
-            buttons = (("+", plus_id), ("−", minus_id))
-        else:
-            # Right pair sits after the end time: [-] moves back, [+] forward.
-            buttons = (("−", minus_id), ("+", plus_id))
-        for symbol, action in buttons:
+        # Both pairs read [-] [+]: minus first, plus second.
+        for symbol, action in (("−", minus_id), ("+", plus_id)):
             btn = tk.Label(box, text=symbol, fg="#f8fafc", bg="#334155",
                            font=("Segoe UI", 9, "bold"), anchor="center",
                            padx=5, pady=0, cursor="hand2")

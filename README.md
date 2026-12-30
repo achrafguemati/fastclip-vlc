@@ -52,7 +52,7 @@ automatically.
   is looping, the bar shows a horizontal `+` / `−` pair on each side of the range:
 
   ```
-  Loop  [+] [−]  16:45 - 17:12  [−] [+]  |  N save  |  V cancel  |  B new start
+  Loop  [−] [+]  16:45 - 17:12  [−] [+]  |  N save  |  V cancel  |  B new start
   ```
 
   The left pair moves the clip **start**, the right pair moves the clip **end**.
