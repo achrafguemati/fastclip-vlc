@@ -42,6 +42,8 @@ class FakeRc:
         self.paused = False
         self.length = 100
         self.frames = 0
+        self.rate = 1.0
+        self.speed_calls = []
 
     def get_time(self):
         return self.now
@@ -78,6 +80,27 @@ class FakeRc:
         self.paused = False
         return True
 
+    def faster(self):
+        self.speed_calls.append("faster")
+        if self.paused:
+            return False
+        self.rate = min(4.0, self.rate * 2.0)
+        return True
+
+    def slower(self):
+        self.speed_calls.append("slower")
+        if self.paused:
+            return False
+        self.rate = max(0.25, self.rate / 2.0)
+        return True
+
+    def normal_speed(self):
+        self.speed_calls.append("normal")
+        if self.paused:
+            return False
+        self.rate = 1.0
+        return True
+
     def status(self):
         self.status_calls = getattr(self, "status_calls", 0) + 1
         path = getattr(self, "status_new_input", None)
@@ -94,12 +117,16 @@ class FakeHud:
         self.hidden = 0
         self.ticks = 0
         self.last_bar = None
+        self.transport = None
 
     def show(self, text, color="#4ade80", sticky=False, duration=2.8):
         self.shows.append({"text": text, "color": color, "sticky": sticky, "duration": duration})
 
     def set_bar(self, text, color="#4ade80"):
         self.last_bar = {"text": text, "color": color}
+
+    def set_transport(self, paused=None, rate=None, loop=None):
+        self.transport = {"paused": paused, "rate": rate, "loop": loop}
 
     def tick(self):
         self.ticks += 1
@@ -527,6 +554,13 @@ class RcClientTests(unittest.TestCase):
             client.close()
             server.close_client = True
             server.join(timeout=2)
+
+    def test_rate_status_lines_update_client_rate(self):
+        client = fw.RcClient()
+        client._observe("status change: ( new rate: 2.000 )")
+        self.assertEqual(client.rate, 2.0)
+        client._observe("status change: ( new input: file:///C:/a.mp4 )")
+        self.assertEqual(client.rate, 1.0)
 
     def test_connect_failure_returns_false(self):
         sock = socket.socket()
@@ -2241,6 +2275,180 @@ class WorkerTests(unittest.TestCase):
 # Lua panel (lupa + minimal fake VLC)
 # ---------------------------------------------------------------------------
 
+    def _transport_worker(self, tmp, now=20):
+        video = tmp / "video.mp4"
+        worker, rc, hud, data = make_worker(tmp, now=now)
+        worker.on_new_input(str(video))
+        activate_worker(worker, data, video)
+        return worker, rc, hud, data
+
+    def test_transport_seek_buttons_skip_and_clamp_and_respect_pause(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=10)
+        rc.paused = False
+        rc.now = 10
+        for ident, seconds in (
+            (fw.HOTKEY_SEEK_P10, 20.0),
+            (fw.HOTKEY_SEEK_M5, 15.0),
+            (fw.HOTKEY_SEEK_P3, 18.0),
+            (fw.HOTKEY_SEEK_M1, 17.0),
+            (fw.HOTKEY_SEEK_P1, 18.0),
+            (fw.HOTKEY_SEEK_P5, 23.0),
+            (fw.HOTKEY_SEEK_M10, 13.0),
+        ):
+            self.assertTrue(worker.dispatch_hotkey(ident))
+            self.assertEqual(rc.now, int(seconds))
+            self.assertAlmostEqual(rc.seek_percent_calls[-1], seconds, places=3)
+            self.assertFalse(rc.paused)
+        # Clamp at zero and just before the end; never seek outside the file.
+        rc.now = 2
+        worker.dispatch_hotkey(fw.HOTKEY_SEEK_M10)
+        self.assertAlmostEqual(rc.seek_percent_calls[-1], 0.0)
+        rc.now = 95
+        worker.dispatch_hotkey(fw.HOTKEY_SEEK_P10)
+        self.assertAlmostEqual(rc.seek_percent_calls[-1], 99.75)
+        # While paused the jump stays paused (resume, seek, pause).
+        rc.paused = True
+        rc.now = 30
+        worker.dispatch_hotkey(fw.HOTKEY_SEEK_P5)
+        self.assertTrue(rc.paused)
+        self.assertEqual(rc.now, 35)
+        self.assertAlmostEqual(rc.seek_percent_calls[-1], 35.0, places=3)
+
+    def test_transport_play_pause_and_speed_buttons(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=20)
+        rc.paused = False
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_PLAY_PAUSE))
+        self.assertTrue(rc.paused)
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_PLAY_PAUSE))
+        self.assertFalse(rc.paused)
+
+        worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+        self.assertEqual(rc.rate, 2.0)
+        worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+        self.assertEqual(rc.rate, 4.0)
+        worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
+        self.assertEqual(rc.rate, 2.0)
+        worker.dispatch_hotkey(fw.HOTKEY_SPEED_NORMAL)
+        self.assertEqual(rc.rate, 1.0)
+        # Speed buttons work while paused and leave VLC paused.
+        rc.paused = True
+        worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
+        self.assertEqual(rc.rate, 0.5)
+        self.assertTrue(rc.paused)
+        self.assertEqual(rc.speed_calls, ["faster", "faster", "slower", "normal", "slower"])
+
+        worker._refresh_bar()
+        self.assertIsNotNone(hud.transport)
+        self.assertTrue(hud.transport["paused"])
+        self.assertAlmostEqual(hud.transport["rate"], 0.5)
+        self.assertFalse(hud.transport["loop"])
+
+    def test_minus3_toggles_3s_loop_until_clicked_again(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=20)
+        rc.paused = False
+        worker._refresh_bar()
+        bar_before = dict(hud.last_bar)
+        shows_before = len(hud.shows)
+
+        # First click: loop the last 3 seconds [17, 20] right away.
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_LOOP_BACK_3))
+        self.assertEqual(worker.quick_loop_range, (17.0, 20.0))
+        self.assertEqual(rc.seek_percent_calls, [17.0])
+        self.assertFalse(rc.paused)
+        self.assertEqual(worker.snapshot()["loop3"], "1")
+        self.assertEqual(len(hud.shows), shows_before)
+        worker._refresh_bar()
+        self.assertTrue(hud.transport["loop"])
+        self.assertEqual(hud.last_bar, bar_before)
+
+        # Tick wraps playback to the start when it reaches the end (playing).
+        rc.now = 20
+        worker.quick_loop_guard_until = 0.0
+        worker._last_quick_poll = 0.0
+        worker.tick()
+        self.assertEqual(rc.seek_percent_calls[-1], 17.0)
+        self.assertEqual(rc.now, 17)
+        self.assertEqual(worker.quick_loop_range, (17.0, 20.0))
+
+        # Paused on the end: no wrap; pause/play button keeps the loop armed.
+        rc.now = 20
+        rc.paused = True
+        worker.quick_loop_guard_until = 0.0
+        worker._last_quick_poll = 0.0
+        before = len(rc.seek_percent_calls)
+        worker.tick()
+        self.assertEqual(len(rc.seek_percent_calls), before)
+        worker.dispatch_hotkey(fw.HOTKEY_PLAY_PAUSE)
+        self.assertFalse(rc.paused)
+        self.assertEqual(worker.quick_loop_range, (17.0, 20.0))
+
+        # Second click on -3s stops the loop without seeking; playback stays.
+        rc.now = 18
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_LOOP_BACK_3))
+        self.assertIsNone(worker.quick_loop_range)
+        self.assertEqual(worker.snapshot()["loop3"], "0")
+        self.assertEqual(rc.now, 18)
+        self.assertEqual(len(rc.seek_percent_calls), before)
+        rc.now = 20
+        worker.quick_loop_guard_until = 0.0
+        worker._last_quick_poll = 0.0
+        worker.tick()
+        self.assertEqual(len(rc.seek_percent_calls), before)
+        worker._refresh_bar()
+        self.assertFalse(hud.transport["loop"])
+        self.assertEqual(len(hud.shows), shows_before)
+        self.assertEqual(hud.last_bar, bar_before)
+
+    def test_minus3_loop_edges_and_other_actions(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=20)
+        rc.paused = False
+        # At 0s there is no last 3 seconds to loop: ignore quietly.
+        rc.now = 0
+        worker.dispatch_hotkey(fw.HOTKEY_LOOP_BACK_3)
+        self.assertIsNone(worker.quick_loop_range)
+        self.assertEqual(rc.seek_percent_calls, [])
+        # Near the start the loop is clamped to 0.
+        rc.now = 2
+        worker.dispatch_hotkey(fw.HOTKEY_LOOP_BACK_3)
+        self.assertEqual(worker.quick_loop_range, (0.0, 2.0))
+        self.assertEqual(rc.seek_percent_calls, [0.0])
+        # Another seek stops the 3s loop before jumping.
+        rc.now = 5
+        worker.dispatch_hotkey(fw.HOTKEY_SEEK_P5)
+        self.assertIsNone(worker.quick_loop_range)
+        self.assertAlmostEqual(rc.seek_percent_calls[-1], 10.0)
+
+        # Starting the 3s loop stops an active clip loop.
+        rc.now = 5
+        worker.handle_mark()
+        rc.now = 8
+        worker.handle_mark()
+        self.assertTrue(worker.preview_active)
+        rc.now = 9
+        worker.dispatch_hotkey(fw.HOTKEY_LOOP_BACK_3)
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.quick_loop_range, (6.0, 9.0))
+        # Marking a new clip (B) stops the 3s loop.
+        rc.paused = False
+        rc.now = 15
+        worker.handle_mark()
+        self.assertIsNone(worker.quick_loop_range)
+
+    def test_minus3_loop_clears_on_new_video_and_switch(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=20)
+        rc.paused = False
+        worker.dispatch_hotkey(fw.HOTKEY_LOOP_BACK_3)
+        self.assertEqual(worker.quick_loop_range, (17.0, 20.0))
+        other = tmp / "other.mp4"
+        worker.on_new_input(str(other))
+        self.assertIsNone(worker.quick_loop_range)
+
+
 FAKE_VLC_LUA = r'''
 vlc = {}
 test_dialogs = {}
@@ -2361,7 +2569,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.5")
+        self.assertEqual(desc.version, "2.6")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2384,6 +2592,9 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("frame stepping is never shown on the bar", g.FastClip.INSTRUCTIONS)
         self.assertIn("move that edge by 1 second", g.FastClip.INSTRUCTIONS)
         self.assertIn("VLC jumps to the new edge paused and the loop stays armed", g.FastClip.INSTRUCTIONS)
+        self.assertIn("second row of mouse buttons", g.FastClip.INSTRUCTIONS)
+        self.assertIn("loop the last 3 seconds again and again until you click -3s again",
+                      g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
@@ -2839,7 +3050,7 @@ class HudStateTests(unittest.TestCase):
             for frame in frames:
                 for button in frame.winfo_children():
                     self.assertEqual(str(button.pack_info().get("side")), "left")
-            row_height = hud._frame.winfo_reqheight()
+            row_height = hud._row.winfo_reqheight()
             self.assertLess(row_height, 64, "stepper bar should stay one row tall")
             # Row order: Loop label, start +/- pair, times, end +/- pair, hint chips.
             order = []
@@ -2860,6 +3071,59 @@ class HudStateTests(unittest.TestCase):
             hud._root.update()
             self.assertEqual(got, [fw.HOTKEY_START_MINUS, fw.HOTKEY_START_PLUS,
                                    fw.HOTKEY_END_MINUS, fw.HOTKEY_END_PLUS])
+        finally:
+            hud.close()
+
+    def test_transport_bar_renders_below_main_row_and_clicks(self):
+        hud = fw.Hud(enabled=True)
+        if not hud.enabled:
+            self.skipTest("tkinter display not available")
+        try:
+            got = []
+            hud.on_action = got.append
+            hud._paint("Ready  |  B start / end = loop  |  C clips (5)", "#4ade80",
+                       (100, 100, 1200, 700))
+            hud._root.update()
+            transport = hud._transport
+            self.assertEqual(hud._transport.master, hud._body)
+            self.assertIn(hud._row.master, (hud._body,))
+            self.assertEqual(str(transport.pack_info().get("side")), "top")
+            self.assertGreaterEqual(transport.winfo_y(), hud._row.winfo_y()
+                                    + hud._row.winfo_reqheight())
+            buttons = [w for w in transport.winfo_children()
+                       if str(w.cget("cursor")) == "hand2"]
+            self.assertEqual([w.cget("text") for w in buttons],
+                             ["?10s", "?5s", "?3s", "?1s", "?",
+                              "+1s", "+3s", "+5s", "+10s",
+                              "Slower", "Faster", "1x"])
+            self.assertEqual([w.cget("text") for w in transport.winfo_children()
+                              if str(w.cget("cursor")) != "hand2"
+                              and w.cget("text") not in ("", "|")], ["1.00x"])
+            for button in buttons:
+                button.event_generate("<Button-1>", x=2, y=2)
+            hud._root.update()
+            self.assertEqual(got, [
+                fw.HOTKEY_SEEK_M10, fw.HOTKEY_SEEK_M5, fw.HOTKEY_LOOP_BACK_3,
+                fw.HOTKEY_SEEK_M1, fw.HOTKEY_PLAY_PAUSE,
+                fw.HOTKEY_SEEK_P1, fw.HOTKEY_SEEK_P3, fw.HOTKEY_SEEK_P5,
+                fw.HOTKEY_SEEK_P10, fw.HOTKEY_SPEED_SLOWER,
+                fw.HOTKEY_SPEED_FASTER, fw.HOTKEY_SPEED_NORMAL,
+            ])
+            play = hud._transport_buttons[fw.HOTKEY_PLAY_PAUSE]
+            loop3 = hud._transport_buttons[fw.HOTKEY_LOOP_BACK_3]
+            self.assertEqual(play.cget("text"), "?")
+            self.assertEqual(hud._rate_label.cget("text"), "1.00x")
+            self.assertEqual(loop3.cget("bg"), "#334155")
+            hud.set_transport(paused=True, rate=1.5, loop=True)
+            hud._root.update()
+            self.assertEqual(play.cget("text"), "?")
+            self.assertEqual(hud._rate_label.cget("text"), "1.50x")
+            self.assertEqual(loop3.cget("bg"), "#a855f7")
+            hud.set_transport(paused=False, rate=1.0, loop=False)
+            hud._root.update()
+            self.assertEqual(play.cget("text"), "?")
+            self.assertEqual(hud._rate_label.cget("text"), "1.00x")
+            self.assertEqual(loop3.cget("bg"), "#334155")
         finally:
             hud.close()
 
