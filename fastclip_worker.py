@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -85,8 +85,8 @@ LOOP_ACTION_SECONDS = {
     HOTKEY_LOOP_M3: 3.0, HOTKEY_LOOP_M1: 1.0,
 }
 TRANSPORT_IDLE_SECONDS = 2.0
-SPEED_STEP = 0.05
-SPEED_MIN = 0.25
+SPEED_STEP = 0.5
+SPEED_MIN = 0.5
 SPEED_MAX = 4.0
 _UNSET = object()
 VK_B = 0x42
@@ -1030,6 +1030,15 @@ class RcClient:
             if found:
                 return int(found.group(1))
         return None
+
+    def start_lua_cli(self) -> bool:
+        """Ask a running VLC's oldrc to load its Lua CLI interface at runtime."""
+        result, _ = self._command(
+            "intf luacli",
+            lambda l: l.strip() if l.strip().startswith("intf:") else None,
+            timeout=0.8,
+        )
+        return bool(result and "returned 0" in result)
 
     def _toggle_pause(self, want_paused: bool, timeout: float = 0.45) -> bool:
         """Toggle pause and wait for VLC to report the requested state."""
@@ -3012,6 +3021,45 @@ class FastClipWorker:
         logger.info("transport: %s", self.last_action)
         self.save_state()
 
+    def _ensure_cli_port(self) -> int | None:
+        """Return the active VLC's CLI port, loading luacli at runtime if needed."""
+        pid = self.active_pid
+        if pid is None:
+            return None
+        port = self._cli_ports.get(pid)
+        if port:
+            return int(port)
+        rc = self.rc
+        if rc is None:
+            return None
+        try:
+            started = rc.start_lua_cli()
+        except RcError as exc:
+            logger.info("transport speed: could not start VLC CLI: %s", exc)
+            return None
+        if not started:
+            logger.info("transport speed: VLC refused runtime CLI start for pid=%s", pid)
+            return None
+        discover = self.discover_cli_fn or discover_vlc_cli_ports
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                mapping = dict(discover() or {})
+            except Exception:
+                mapping = {}
+            for key, value in mapping.items():
+                try:
+                    self._cli_ports[int(key)] = int(value)
+                except (TypeError, ValueError):
+                    pass
+            port = self._cli_ports.get(pid)
+            if port:
+                logger.info("VLC Lua CLI started at runtime: pid=%s cli=%s", pid, port)
+                return int(port)
+            time.sleep(0.1)
+        logger.info("transport speed: runtime VLC CLI port not found for pid=%s", pid)
+        return None
+
     def _set_cli_rate(self, rate: float) -> bool:
         """Send an absolute rate to the focused VLC's Lua CLI port."""
         port = self._cli_ports.get(self.active_pid)
@@ -3020,7 +3068,7 @@ class FastClipWorker:
         return CliClient(RC_HOST, int(port), timeout=0.8).set_rate(rate)
 
     def handle_speed(self, action: str) -> None:
-        """Transport Slower/Faster/1x buttons: exact 0.05x steps via VLC CLI."""
+        """Transport Slower/Faster/1x buttons: exact 0.5x steps via VLC CLI."""
         if not self._require_video():
             return
         try:
@@ -3037,10 +3085,10 @@ class FastClipWorker:
             target = 1.0
         else:
             return
-        if not self._cli_ports.get(self.active_pid):
-            self.last_action = "Speed 0.05x needs VLC CLI (restart VLC)"
-            self.message = "restart VLC to change speed by 0.05x"
-            logger.info("transport speed %s: no CLI port for pid=%s",
+        if not self._ensure_cli_port():
+            self.last_action = "Speed control unavailable"
+            self.message = "VLC speed control unavailable"
+            logger.info("transport speed %s: no VLC CLI available for pid=%s",
                         action, self.active_pid)
             self.save_state()
             return

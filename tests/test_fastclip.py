@@ -44,6 +44,12 @@ class FakeRc:
         self.frames = 0
         self.rate = 1.0
         self.speed_calls = []
+        self.start_cli_calls = 0
+        self.start_cli_ok = False
+
+    def start_lua_cli(self):
+        self.start_cli_calls += 1
+        return self.start_cli_ok
 
     def get_time(self):
         return self.now
@@ -2346,42 +2352,44 @@ class WorkerTests(unittest.TestCase):
 
         with mock.patch.object(worker, "_set_cli_rate", side_effect=fake_cli):
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
-            self.assertEqual(rc.rate, 1.05)
+            self.assertEqual(rc.rate, 1.5)
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
-            self.assertEqual(rc.rate, 1.10)
+            self.assertEqual(rc.rate, 2.0)
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
-            self.assertEqual(rc.rate, 1.05)
+            self.assertEqual(rc.rate, 1.5)
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_NORMAL)
             self.assertEqual(rc.rate, 1.0)
             # Speed buttons work while paused, leave VLC paused, and do not
             # use oldrc's faster/slower/normal 1.1x/0.9x commands.
             rc.paused = True
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
-            self.assertEqual(rc.rate, 0.95)
+            self.assertEqual(rc.rate, 0.5)
             self.assertTrue(rc.paused)
-        self.assertEqual(sent, [1.05, 1.10, 1.05, 1.0, 0.95])
+        self.assertEqual(sent, [1.5, 2.0, 1.5, 1.0, 0.5])
         self.assertEqual(rc.speed_calls, [])
 
         worker._refresh_bar()
         self.assertIsNotNone(hud.transport)
         self.assertTrue(hud.transport["paused"])
-        self.assertAlmostEqual(hud.transport["rate"], 0.95)
+        self.assertAlmostEqual(hud.transport["rate"], 0.5)
         self.assertIsNone(hud.transport["loop_seconds"])
 
     def test_speed_steps_round_clamp_and_require_cli(self):
         tmp = Path(tempfile.mkdtemp())
         worker, rc, hud, data = self._transport_worker(tmp, now=20)
-        # Without a Lua CLI port the rate stays untouched and the bar says why.
+        # Without a Lua CLI port VLC is asked to load one at runtime; if it
+        # refuses, the rate stays untouched and the bar says why.
         worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
         self.assertEqual(rc.rate, 1.0)
-        self.assertIn("restart vlc", worker.message.lower())
+        self.assertEqual(rc.start_cli_calls, 1)
+        self.assertIn("unavailable", worker.message.lower())
         # If VLC refuses the CLI command, the rate also stays untouched.
         worker._cli_ports[worker.active_pid] = 43210
         with mock.patch.object(worker, "_set_cli_rate", return_value=False):
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
         self.assertEqual(rc.rate, 1.0)
         self.assertEqual(worker.message, "speed unchanged")
-        # Effective rate from an older non-0.05 step rounds to the nearest step.
+        # Effective rate from an older non-0.5 step rounds to the nearest step.
         sent = []
 
         def fake_cli(rate):
@@ -2391,15 +2399,36 @@ class WorkerTests(unittest.TestCase):
         with mock.patch.object(worker, "_set_cli_rate", side_effect=fake_cli):
             rc.rate = 1.1
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
-            self.assertEqual(rc.rate, 1.15)
-            rc.rate = 0.25
+            self.assertEqual(rc.rate, 1.5)
+            rc.rate = 0.5
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_SLOWER)
-            self.assertEqual(rc.rate, 0.25)
+            self.assertEqual(rc.rate, 0.5)
             rc.rate = 4.0
             worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
             self.assertEqual(rc.rate, 4.0)
-        self.assertEqual(sent, [1.15, 0.25, 4.0])
-        self.assertEqual(worker.snapshot()["version"], "2.8.0")
+        self.assertEqual(sent, [1.5, 0.5, 4.0])
+        self.assertEqual(worker.snapshot()["version"], "2.9.0")
+
+    def test_speed_auto_loads_lua_cli_at_runtime(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = self._transport_worker(tmp, now=20)
+        worker.active_pid = 777
+        worker.discover_cli_fn = lambda: {777: 54321}
+        rc.start_cli_ok = True
+        sent = []
+        with mock.patch.object(worker, "_set_cli_rate",
+                               side_effect=lambda rate: sent.append(round(rate, 2)) or True):
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+        self.assertEqual(rc.start_cli_calls, 1)
+        self.assertEqual(worker._cli_ports[777], 54321)
+        self.assertEqual(sent, [1.5])
+        self.assertEqual(rc.rate, 1.5)
+        self.assertEqual(worker.message, "ok")
+        # Once loaded the port is cached: another click does not reload it.
+        with mock.patch.object(worker, "_set_cli_rate", return_value=True):
+            worker.dispatch_hotkey(fw.HOTKEY_SPEED_FASTER)
+        self.assertEqual(rc.start_cli_calls, 1)
+        self.assertEqual(rc.rate, 2.0)
 
     def test_cli_client_sets_exact_rate_and_probe_classifies_ports(self):
         class FakeSocket:
@@ -2429,11 +2458,11 @@ class WorkerTests(unittest.TestCase):
                   b"Command Line Interface initialized. Type `help' for help.\r\n> ")
         cli_sock = FakeSocket([banner, b"> "])
         with mock.patch.object(fw.socket, "create_connection", return_value=cli_sock):
-            self.assertTrue(fw.CliClient("127.0.0.1", 5555).set_rate(1.05))
-        self.assertEqual(cli_sock.sent, [b"rate 1.050\n"])
+            self.assertTrue(fw.CliClient("127.0.0.1", 5555).set_rate(1.5))
+        self.assertEqual(cli_sock.sent, [b"rate 1.500\n"])
         bad_sock = FakeSocket([banner, b"Error in rate\n> "])
         with mock.patch.object(fw.socket, "create_connection", return_value=bad_sock):
-            self.assertFalse(fw.CliClient("127.0.0.1", 5555).set_rate(1.05))
+            self.assertFalse(fw.CliClient("127.0.0.1", 5555).set_rate(1.5))
         probe_sock = FakeSocket([banner])
         with mock.patch.object(fw.socket, "create_connection", return_value=probe_sock):
             self.assertEqual(fw.probe_vlc_port(5555), "cli")
@@ -2726,7 +2755,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.8.0")
+        self.assertEqual(desc.version, "2.9.0")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2755,7 +2784,7 @@ class LuaPanelTests(unittest.TestCase):
                       g.FastClip.INSTRUCTIONS)
         self.assertIn("Click that loop button to repeat the last 10, 5, 3 or 1 seconds again and again until you click it again",
                       g.FastClip.INSTRUCTIONS)
-        self.assertIn("Slower and Faster change the speed by exactly 0.05x per click",
+        self.assertIn("Slower and Faster change the speed by exactly 0.5x per click",
                       g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")

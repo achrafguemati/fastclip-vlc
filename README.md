@@ -57,9 +57,10 @@ automatically.
   repeat the last 10, 5, 3 or 1 seconds again and again until you click it
   again; its button stays purple while on, and other seeks or clip actions
   cancel it. **Slower** and **Faster** change the playback speed by exactly
-  **0.05x** per click (0.25x to 4.00x), **1x** resets it, and the current
-  speed is shown between them. This bar is mouse-only and never takes focus
-  away from VLC.
+  **0.5x** per click (0.5x to 4.0x), **1x** resets it, and the current
+  speed is shown between them. If a running VLC did not start with the Lua
+  CLI, FastClip loads it on the first speed click automatically. This bar is
+  mouse-only and never takes focus away from VLC.
 
 - **Frame stepping (A / E), not shown on the bar.** Press **E** as usual in VLC
   for the next frame, and **A** to step one frame back. Pressing **A** pauses
@@ -193,7 +194,8 @@ The installer:
 4. Backs up `vlcrc` and enables VLC's local remote control and Lua CLI by
    changing `extraintf=pause_click` to `extraintf=pause_click:rc:luacli` and
    setting `rc-host=127.0.0.1:0` and `rc-quiet=1`. The Lua CLI is what lets
-   **Slower / Faster** change speed by exactly 0.05x.
+   **Slower / Faster** change speed by exactly 0.5x; FastClip can also load
+   it into an already running VLC when you first click a speed button.
 
 **Fully quit VLC (Ctrl+Q or close every VLC window) and reopen it** before
 using the new version. Reinstalling files while VLC is running is not enough:
@@ -251,9 +253,10 @@ The helper exits by itself when VLC closes.
 - **"VLC remote control is not reachable"** - the `vlcrc` settings are not
   active. Confirm `extraintf=pause_click:rc:luacli`, `rc-host=127.0.0.1:0` and
   `rc-quiet=1`, then fully restart VLC.
-- **Speed buttons say restart VLC** - version 2.8.0 changes speed through
-  VLC's Lua CLI, which only loads at VLC startup. Fully quit and reopen VLC
-  once after installing.
+- **Speed buttons say speed control unavailable** - FastClip changes speed
+  through VLC's Lua CLI and loads it on demand over the remote control. If
+  that fails, fully quit and reopen VLC once after installing, and check
+  `fastclip.log` for `runtime CLI` or `speed` messages.
 - **Hotkeys do nothing** - make sure the VLC video window is in front (not a
   browser or Explorer). Look for `hotkeys registered` in `fastclip.log`. If it
   says a key could not be registered, another program is using that letter as
