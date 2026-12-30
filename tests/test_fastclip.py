@@ -36,15 +36,41 @@ class FakeRc:
     def __init__(self, now=0):
         self.now = now
         self.seeks = []
+        self.seek_percent_calls = []
         self.on_new_input = None
         self.last_uri = None
         self.paused = False
+        self.length = 100
+        self.frames = 0
 
     def get_time(self):
         return self.now
 
     def seek(self, seconds):
         self.seeks.append(seconds)
+
+    def get_length(self):
+        return self.length
+
+    def is_paused(self):
+        return self.paused
+
+    def pause_if_playing(self):
+        if self.paused:
+            return False
+        self.paused = True
+        return True
+
+    def pause_now(self):
+        self.paused = True
+
+    def seek_percent(self, percent):
+        self.seek_percent_calls.append(percent)
+        self.now = int(self.length * percent / 100.0)
+        self.frames += 1
+
+    def stats_frames(self):
+        return self.frames
 
     def resume_if_paused(self):
         if not self.paused:
@@ -243,6 +269,15 @@ class PureHelperTests(unittest.TestCase):
         worker.apply_video_hint()
         self.assertEqual(worker.video_path, r"D:\New\Clip.mkv")
 
+    def test_frame_rate_parsing_and_frame_time_format(self):
+        self.assertEqual(fw.parse_frame_rate("30/1"), 30.0)
+        self.assertAlmostEqual(fw.parse_frame_rate("24000/1001"), 23.976, places=3)
+        self.assertEqual(fw.parse_frame_rate("25"), 25.0)
+        self.assertIsNone(fw.parse_frame_rate("0/0"))
+        self.assertIsNone(fw.parse_frame_rate(""))
+        self.assertEqual(fw.fmt_frame_time(1234), "00:01.23")
+        self.assertEqual(fw.fmt_frame_time(-5), "00:00.00")
+
     def test_hotkeys_are_single_unmodified_keys(self):
         self.assertEqual(fw.HOTKEYS, {
             fw.HOTKEY_A: (0, ord("B")),
@@ -250,7 +285,10 @@ class PureHelperTests(unittest.TestCase):
             fw.HOTKEY_CANCEL: (0, ord("V")),
             fw.HOTKEY_PREVIEW: (0, ord("M")),
             fw.HOTKEY_PICKER: (0, ord("C")),
+            fw.HOTKEY_FRAME_PREV: (0, ord("A")),
         })
+        # E stays VLC's own next-frame key: FastClip never grabs it.
+        self.assertNotIn(ord("E"), [vk for _mods, vk in fw.HOTKEYS.values()])
         self.assertEqual(fw.PICKER_HOTKEYS, {
             fw.HOTKEY_LEFT: (0, 0x25),
             fw.HOTKEY_RIGHT: (0, 0x27),
@@ -264,7 +302,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(fw.HOTKEY_NAMES[fw.HOTKEY_PICKER], "C")
         self.assertEqual(fw.HOTKEY_NAMES[fw.HOTKEY_LEFT], "Left")
         # Picker-only keys must not be grabbed while the picker is closed, so
-        # arrows, Enter, F (fullscreen), A (aspect) and Esc keep working in VLC.
+        # arrows, Enter, F (fullscreen) and Esc keep working in VLC.
         for ident in fw.PICKER_HOTKEYS:
             self.assertNotIn(ident, fw.HOTKEYS)
 
@@ -274,10 +312,16 @@ class PureHelperTests(unittest.TestCase):
         listener = fw.HotkeyListener(queue_module.Queue(), picker_state=lambda: flag[0])
         self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
         flag[0] = True
-        self.assertEqual(set(listener._desired_hotkeys()),
-                         set(fw.HOTKEYS) | set(fw.PICKER_HOTKEYS))
+        # In the picker A means play all, so the previous-frame hotkey steps aside.
+        picker_expected = (set(fw.HOTKEYS) - {fw.HOTKEY_FRAME_PREV}) | set(fw.PICKER_HOTKEYS)
+        desired = listener._desired_hotkeys()
+        self.assertEqual(set(desired), picker_expected)
+        self.assertNotIn(fw.HOTKEY_FRAME_PREV, desired)
+        self.assertEqual(desired[fw.HOTKEY_ALL], (0, ord("A")))
         flag[0] = False
-        self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
+        desired = listener._desired_hotkeys()
+        self.assertEqual(set(desired), set(fw.HOTKEYS))
+        self.assertEqual(desired[fw.HOTKEY_FRAME_PREV], (0, ord("A")))
 
     def test_hotkey_listener_off_until_video_is_activated(self):
         import queue as queue_module
@@ -291,7 +335,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
         picker[0] = True
         self.assertEqual(set(listener._desired_hotkeys()),
-                         set(fw.HOTKEYS) | set(fw.PICKER_HOTKEYS))
+                         (set(fw.HOTKEYS) - {fw.HOTKEY_FRAME_PREV}) | set(fw.PICKER_HOTKEYS))
         active[0] = False
         self.assertEqual(listener._desired_hotkeys(), {})
 
@@ -1749,6 +1793,66 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.video_path, str(v1))
         self.assertTrue(worker.video_activated)
 
+    def test_a_steps_one_frame_back_and_never_changes_the_bar(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        worker, rc, hud, data = make_worker(tmp, now=10)
+        worker.on_new_input(str(video))
+        activate_worker(worker, data, video)
+        rc.now = 2
+        worker.tick()
+        bar_before = hud.last_bar["text"]
+        shows_before = len(hud.shows)
+
+        # While playing: A pauses and steps back one frame (25 fps fallback = 40 ms).
+        rc.paused = False
+        rc.now = 10
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_FRAME_PREV))
+        self.assertTrue(rc.paused)
+        self.assertEqual(len(rc.seek_percent_calls), 1)
+        self.assertAlmostEqual(rc.seek_percent_calls[0], 9.98, places=2)
+        self.assertIn("Previous frame at 00:09.98", worker.snapshot()["last_action"])
+        self.assertEqual(worker.snapshot()["last_result"], "paused")
+        # Frame stepping must not show on the bar or toast anything.
+        self.assertEqual(hud.last_bar["text"], bar_before)
+        self.assertEqual(len(hud.shows), shows_before)
+
+        # Already paused: each A goes back exactly one more frame.
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_FRAME_PREV))
+        self.assertEqual(len(rc.seek_percent_calls), 2)
+        self.assertAlmostEqual(rc.seek_percent_calls[1], 9.94, places=2)
+        self.assertIn("Previous frame at 00:09.94", worker.snapshot()["last_action"])
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_FRAME_PREV))
+        self.assertAlmostEqual(rc.seek_percent_calls[2], 9.90, places=2)
+        self.assertEqual(hud.last_bar["text"], bar_before)
+        self.assertEqual(len(hud.shows), shows_before)
+
+        # A while looping stops the loop so the frame can be stepped freely.
+        rc.paused = False
+        rc.now = 5
+        worker.handle_mark()
+        rc.now = 8
+        worker.handle_mark()
+        self.assertTrue(worker.preview_active)
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_FRAME_PREV))
+        self.assertFalse(worker.preview_active)
+        self.assertTrue(rc.paused)
+
+    def test_a_in_picker_still_plays_all_and_never_steps_frames(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+        ]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+        worker.handle_picker_next()
+        self.assertTrue(worker.picker_open)
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_ALL))
+        self.assertEqual(worker.clip_play_mode, "all")
+        self.assertEqual(rc.seek_percent_calls, [])
+        self.assertFalse(rc.paused)
+
     def test_clip_detection_bar_appears_inside_saved_clip_and_resets_after(self):
         tmp = Path(tempfile.mkdtemp())
         video = tmp / "video.mp4"
@@ -2055,11 +2159,12 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.2")
+        self.assertEqual(desc.version, "2.3")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
-                     "Left/Right choose, C again loop", "F full", "A all", "M = replay loop", "V = stop / close"]:
+                     "Left/Right choose, C again loop", "F full", "A all", "M = replay loop", "V = stop / close",
+                     "A = previous frame", "E = VLC next frame"]:
             self.assertIn(part, help_text)
         for forbidden in ["Shift", "Ctrl", "Alt", "F11", "F12"]:
             self.assertNotIn(forbidden, help_text)
@@ -2073,6 +2178,8 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("the bar shows that clip number with L loop", g.FastClip.INSTRUCTIONS)
         self.assertIn("L = loop clip under playback", help_text)
         self.assertIn("B start / end", g.FastClip.INSTRUCTIONS)
+        self.assertIn("Press E (VLC's own next frame) or A (previous frame)", g.FastClip.INSTRUCTIONS)
+        self.assertIn("frame stepping is never shown on the bar", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")

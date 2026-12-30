@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -43,6 +43,7 @@ HOTKEY_CANCEL = 3     # V
 HOTKEY_PREVIEW = 4    # M
 HOTKEY_PICKER = 5     # C
 HOTKEY_LOOP_DETECTED = 6  # L (only while playback is inside a saved clip)
+HOTKEY_FRAME_PREV = 7     # A: previous frame (in the picker A is still play all)
 HOTKEY_LEFT = 20      # picker only
 HOTKEY_RIGHT = 21     # picker only
 HOTKEY_ENTER = 22     # picker only
@@ -68,6 +69,7 @@ HOTKEYS = {
     HOTKEY_CANCEL: (0, VK_V),
     HOTKEY_PREVIEW: (0, VK_M),
     HOTKEY_PICKER: (0, VK_C),
+    HOTKEY_FRAME_PREV: (0, VK_A),
 }
 # These keys keep their normal VLC meaning until the clip picker is open.
 PICKER_HOTKEYS = {
@@ -86,7 +88,7 @@ HOTKEY_NAMES = {
     HOTKEY_A: "B", HOTKEY_SAVE: "N", HOTKEY_CANCEL: "V", HOTKEY_PREVIEW: "M",
     HOTKEY_PICKER: "C", HOTKEY_LEFT: "Left", HOTKEY_RIGHT: "Right",
     HOTKEY_ENTER: "Enter", HOTKEY_FULL: "F", HOTKEY_ALL: "A", HOTKEY_CLOSE: "Esc",
-    HOTKEY_LOOP_DETECTED: "L",
+    HOTKEY_LOOP_DETECTED: "L", HOTKEY_FRAME_PREV: "A",
 }
 
 logger = logging.getLogger("fastclip")
@@ -223,6 +225,65 @@ def read_activate_hint_info(data_dir: Path, max_age: float = 300.0) -> tuple[str
     if not path:
         return None
     return path, updated, values.get("nonce", "")
+
+
+def parse_frame_rate(text: str) -> float | None:
+    """Parse an ffprobe frame rate such as 30/1 or 24000/1001."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if "/" in text:
+        num, _, den = text.partition("/")
+        try:
+            n, d = float(num), float(den)
+        except ValueError:
+            return None
+        if d == 0:
+            return None
+        value = n / d
+    else:
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+    return value if value > 0 else None
+
+
+def ffprobe_for(ffmpeg: str) -> str:
+    """ffprobe beside the configured ffmpeg, else ffprobe on PATH."""
+    if ffmpeg and (os.sep in ffmpeg or "/" in ffmpeg):
+        candidate = Path(ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if candidate.is_file():
+            return str(candidate)
+    return "ffprobe"
+
+
+def probe_video_fps(path: str, ffmpeg: str = "ffmpeg") -> float | None:
+    """Ask ffprobe for the video's frame rate; None when unavailable."""
+    try:
+        proc = subprocess.run(
+            [ffprobe_for(ffmpeg), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=6,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        rate = parse_frame_rate(line)
+        if rate and 1.0 <= rate <= 240.0:
+            return rate
+    return None
+
+
+def fmt_frame_time(ms: float) -> str:
+    ms = max(0.0, float(ms))
+    total = int(ms // 1000)
+    centis = int((ms - total * 1000) // 10)
+    return f"{fmt_time(total)}.{centis:02d}"
 
 
 def next_clip_number(clips_dir: Path, stem: str) -> int:
@@ -466,6 +527,8 @@ class HotkeyListener(threading.Thread):
         if self.picker_state is not None:
             try:
                 if self.picker_state():
+                    # In the picker A means "play all", not previous frame.
+                    desired.pop(HOTKEY_FRAME_PREV, None)
                     desired.update(PICKER_HOTKEYS)
             except Exception:
                 logger.debug("picker_state callback failed", exc_info=True)
@@ -712,6 +775,57 @@ class RcClient:
         value = f"{float(seconds):.3f}".rstrip("0").rstrip(".")
         self._command("seek " + value, lambda l: l if l.startswith("seek:") else None, timeout=0.8)
 
+    def seek_percent(self, percent: float) -> None:
+        """Seek to a position given as a percentage of the video length."""
+        value = max(0.0, min(100.0, float(percent)))
+        self._command("seek " + f"{value:.6f}" + "%",
+                      lambda l: l if l.startswith("seek:") else None, timeout=0.8)
+
+    def stats_frames(self) -> int | None:
+        """Number of frames displayed so far, from VLC's stats command."""
+        lines: list[str] = []
+
+        def match(line: str):
+            lines.append(line)
+            return line if "end of statistical info" in line else None
+
+        self._command("stats", match, timeout=0.8)
+        for line in lines:
+            found = re.search(r"frames displayed\s*:\s*(\d+)", line)
+            if found:
+                return int(found.group(1))
+        return None
+
+    def _toggle_pause(self, want_paused: bool, timeout: float = 0.45) -> bool:
+        """Toggle pause and wait for VLC to report the requested state."""
+        if self.paused == want_paused:
+            return True
+        pause_match = lambda l: l if l.startswith("pause:") else None
+        self._command("pause", pause_match, timeout=0.8)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                self.pump(0.04)
+            except RcError:
+                break
+            if self.paused == want_paused:
+                return True
+            self.status()
+            if self.paused == want_paused:
+                return True
+        return self.paused == want_paused
+
+    def pause_if_playing(self) -> bool:
+        """Pause VLC if it is playing; return True when it was paused by us."""
+        if self.is_paused():
+            return False
+        self._toggle_pause(True)
+        return True
+
+    def pause_now(self) -> None:
+        """Pause VLC right after a resume."""
+        self._toggle_pause(True)
+
     def status(self) -> str:
         text, _ = self._command("status", lambda l: l if l.startswith("status:") else None, timeout=0.8)
         return text or ""
@@ -725,13 +839,7 @@ class RcClient:
         """Unpause VLC if needed; return True when playback was resumed."""
         if not self.is_paused():
             return False
-        pause_match = lambda l: l if l.startswith("pause:") else None
-        self._command("pause", pause_match, timeout=0.8)
-        self.paused = False
-        # VLC's reply can arrive before the state line; confirm once.
-        if self.is_paused():
-            self._command("pause", pause_match, timeout=0.8)
-            self.paused = False
+        self._toggle_pause(False)
         return True
 
 
@@ -1207,6 +1315,11 @@ class FastClipWorker:
         self.clip_play_guard_until: float = 0.0
         self.clip_play_time: int | None = None
         self.detected_clip: ClipEntry | None = None
+        self._frame_fps_path: str | None = None
+        self._frame_fps: float | None = None
+        self._frame_pos_ms: float | None = None
+        self._frame_offset: float | None = None
+        self._frame_last_frames: int | None = None
         self.jobs: list[ClipJob] = []
         self.clips: list[ClipEntry] = []
         self.clips_path: Path | None = None
@@ -1249,9 +1362,21 @@ class FastClipWorker:
             self.active_pid = None
             self.rc = None
 
+    def _reset_frame_state(self) -> None:
+        self._frame_pos_ms = None
+        self._frame_offset = None
+        self._frame_last_frames = None
+        self._frame_fps_path = None
+        self._frame_fps = None
+
+    def _forget_frame_position(self) -> None:
+        self._frame_pos_ms = None
+        self._frame_last_frames = None
+
     def _clear_video(self) -> None:
         self.video_path = None
         self.video_activated = False
+        self._reset_frame_state()
         self.a = None
         self.last_range = None
         self.last_saved = False
@@ -1290,6 +1415,7 @@ class FastClipWorker:
             self.picker_open = False
             self.detected_clip = None
             self._last_detect_poll = 0.0
+            self._forget_frame_position()
             self.active_pid = pid
             self.rc = self._clients[pid]
         if path is None:
@@ -1862,6 +1988,7 @@ class FastClipWorker:
         if path == self.video_path:
             return
         self.video_path = path
+        self._reset_frame_state()
         if self.active_pid is not None:
             self._client_paths[self.active_pid] = path
         self.video_activated = False
@@ -2004,6 +2131,7 @@ class FastClipWorker:
             return None
         if resumed:
             logger.info("playback was paused - resumed")
+            self._forget_frame_position()
         return resumed
 
     def _start_loop(self, start: int, end: int) -> bool:
@@ -2021,6 +2149,151 @@ class FastClipWorker:
         self.message = "preview loop"
         logger.info("preview loop on: %s-%s (resumed=%s)", start, end, resumed)
         return True
+
+    # -- frame stepping (A = previous frame; E stays VLC's own next frame) --
+    def _frame_ms(self) -> float:
+        path = self.video_path or ""
+        if path and self._frame_fps_path == path and self._frame_fps:
+            return 1000.0 / self._frame_fps
+        fps = probe_video_fps(path, self.settings.get("ffmpeg", "ffmpeg")) if path else None
+        if not fps:
+            fps = 25.0
+        self._frame_fps_path = path
+        self._frame_fps = fps
+        return 1000.0 / fps
+
+    def _pause_for_frame_step(self) -> bool:
+        """Pause playback if needed; return True when VLC is paused."""
+        try:
+            was_paused = self.rc.is_paused()
+            if not was_paused:
+                self.rc.pause_if_playing()
+                self._forget_frame_position()
+            return bool(self.rc.is_paused())
+        except RcError as exc:
+            self.fail("Lost connection to VLC: " + str(exc))
+            return False
+
+    def _read_frame_stats(self) -> int | None:
+        stats_fn = getattr(self.rc, "stats_frames", None)
+        if stats_fn is None:
+            return None
+        try:
+            return stats_fn()
+        except RcError:
+            return None
+
+    def _frame_position_ms(self) -> float | None:
+        """Best estimate of the paused frame's timestamp in milliseconds."""
+        try:
+            now_s = self.rc.get_time()
+        except RcError as exc:
+            self.fail("Lost connection to VLC: " + str(exc))
+            return None
+        frame_ms = self._frame_ms()
+        frames = self._read_frame_stats()
+        if frames is not None:
+            if self._frame_pos_ms is not None and self._frame_last_frames == frames:
+                return self._frame_pos_ms
+            offset = self._frame_offset if self._frame_offset is not None else 0.0
+            estimate = (frames - 1.0 - offset) * frame_ms
+            low = now_s * 1000.0 - 150.0
+            high = (now_s + 1.0) * 1000.0 + 350.0
+            if low <= estimate <= high:
+                self._frame_offset = offset
+                self._frame_pos_ms = max(0.0, estimate)
+                self._frame_last_frames = frames
+                return self._frame_pos_ms
+            # After a manual VLC seek the frame count no longer matches the
+            # reported second: resync to a mid-frame estimate of that second.
+            base = now_s * 1000.0 + frame_ms * 0.5
+            self._frame_offset = frames - 1.0 - base / frame_ms
+            self._frame_pos_ms = base
+            self._frame_last_frames = frames
+            return base
+        if self._frame_pos_ms is not None:
+            return self._frame_pos_ms
+        self._frame_pos_ms = now_s * 1000.0 + frame_ms * 0.5
+        return self._frame_pos_ms
+
+    def _calibrate_frame_after_seek(self, target_ms: float, frames: int | None) -> None:
+        frame_ms = self._frame_ms()
+        self._frame_pos_ms = target_ms
+        self._frame_last_frames = frames
+        if frames is not None:
+            self._frame_offset = frames - 1.0 - target_ms / frame_ms
+        else:
+            self._frame_offset = None
+
+    def _seek_paused_to_ms(self, target_ms: float) -> bool:
+        """Seek while paused: oldrc blocks seek when paused, so resume, seek, pause."""
+        try:
+            length = self.rc.get_length()
+        except RcError:
+            length = 0
+        if not length or length <= 0:
+            self.fail("VLC did not report the video length.")
+            return False
+        percent = max(0.0, min(100.0, (target_ms / (length * 1000.0)) * 100.0))
+        frames_before = self._read_frame_stats()
+        try:
+            self.rc.resume_if_paused()
+            self.rc.seek_percent(percent)
+            self.rc.pause_now()
+        except RcError as exc:
+            self.fail("Could not seek VLC: " + str(exc))
+            return False
+        # Wait for VLC to finish the seek and show the frame at the target.
+        target_s = target_ms / 1000.0
+        deadline = time.monotonic() + 0.55
+        frames_after = frames_before
+        while time.monotonic() < deadline:
+            try:
+                current = self.rc.get_time()
+            except RcError:
+                current = None
+            time_ok = current is not None and abs(current - target_s) <= 1.05
+            frames_after = self._read_frame_stats()
+            frames_ok = (frames_before is None or frames_after is None
+                         or frames_after != frames_before)
+            if time_ok and frames_ok:
+                break
+            time.sleep(0.025)
+        if frames_after == frames_before:
+            time.sleep(0.05)
+            frames_after = self._read_frame_stats()
+        self._calibrate_frame_after_seek(target_ms, frames_after)
+        return True
+
+    def _frame_step_ready(self) -> bool:
+        if not self._require_video() or self.picker_open:
+            return False
+        if self.clip_play_mode:
+            self._stop_clip_play(quiet=True)
+        if self.preview_active:
+            self.stop_preview(quiet=True)
+        return self._pause_for_frame_step()
+
+    def handle_frame_prev(self) -> None:
+        """A: pause if needed and step one frame backward (no bar changes)."""
+        if not self._frame_step_ready():
+            return
+        frame_ms = self._frame_ms()
+        pos = self._frame_position_ms()
+        if pos is None:
+            return
+        target = max(0.0, pos - frame_ms)
+        if pos <= frame_ms * 0.5:
+            self.last_action = "Previous frame at 00:00.00"
+            self.message = "paused"
+            self.save_state()
+            return
+        if not self._seek_paused_to_ms(target):
+            return
+        self.last_action = f"Previous frame at {fmt_frame_time(target)}"
+        self.message = "paused"
+        logger.info("frame prev: %s", self.last_action)
+        self.save_state()
 
     def handle_mark(self) -> None:
         """B: first press marks start, second press marks end and loops A-B."""
@@ -2356,6 +2629,8 @@ class FastClipWorker:
             if self.detected_clip is None:
                 return False
             self.handle_loop_detected()
+        elif ident == HOTKEY_FRAME_PREV:
+            self.handle_frame_prev()
         else:
             return False
         return True

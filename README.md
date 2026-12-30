@@ -13,6 +13,7 @@ mouse only (click B to mark, B again to loop, N to save, C for clips, etc.).
 | Key | What it does |
 | --- | --- |
 | **B** | First press marks the **start** at the current time. Press **B** again at the end to mark the range and **start looping A-B in VLC**. The clip is **not saved** yet. |
+| **A** | **Previous frame**: pauses VLC and steps one frame back. **E** stays VLC's own next-frame key. Inside the clip picker **A** still means play all. Frame stepping is not shown on the bar. |
 | **N** | Save the marked or looping clip as the next numbered file: clip 1, clip 2, clip 3... The loop keeps playing and the on-screen bar turns green. **While a saved clip is looping or playing full/all, N = next saved clip** (jumps at once and wraps around). While the picker is open, N moves the selection to the next clip. |
 | **M** | Replay the last marked or saved clip on loop. Press **M** again to stop looping. |
 | **L** | **Only while normal playback is inside a saved clip**: the bar shows `Clip #3 here ... | B start / end | L loop`; press **L** (or click **L loop** on the bar) to start looping that clip at once, or press **B** (or click **B start / end**) to mark a new clip inside it. Outside saved clips **L** keeps its normal VLC meaning. |
@@ -25,8 +26,10 @@ mouse only (click B to mark, B again to loop, N to save, C for clips, etc.).
 
 The picker keys (**Left / Right / F / A / Esc**) are only grabbed while the
 picker is open, and **L** is only grabbed while a saved clip is detected under
-playback, so arrows, **F** (fullscreen), **A** (aspect), **L**, Enter and **Esc**
-keep their normal VLC meaning the rest of the time. Enter still works as an
+playback, so arrows, **F** (fullscreen), **L**, Enter and **Esc**
+keep their normal VLC meaning the rest of the time. **E** always stays VLC's
+own next-frame key; outside the picker **A** steps back one frame (instead of
+toggling VLC's aspect ratio). Enter still works as an
 alias for **C** while the picker is open. If nothing is
 playing or the video is paused, the picker and **B** resume playback
 automatically.
@@ -39,6 +42,11 @@ automatically.
   **B start / end** to mark a new clip while inside the detected one. When playback leaves the clip, the bar resets
   to its normal state by itself; entering another saved clip shows that clip
   number instead.
+
+- **Frame stepping (A / E), not shown on the bar.** Press **E** as usual in VLC
+  for the next frame, and **A** to step one frame back. Pressing **A** pauses
+  playback first if needed; it also stops a running loop so you can step
+  freely. Frame steps never change the bar text.
 
 - **B** marks a new clip any time. If a loop is running, pressing **B** stops
   it and discards any unsaved mark. Saved clips are never deleted.
