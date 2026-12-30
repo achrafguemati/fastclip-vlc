@@ -7,10 +7,11 @@ local M = {}
 M.HELPER_STALE_SECONDS = 7
 M.MAX_CLIP_ROWS = 6
 M.HOTKEY_HELP = "B = start, B again = end + loop   |   N = save clip / next clip while playing   |   C = clips (Left/Right choose, C again loop, F full, A all)   |   M = replay loop   |   V = stop / close"
-M.INSTRUCTIONS = "Press B at the clip start and B again at the end: VLC loops that part right away. Press N to save it as clip 1, 2, 3... Press C to open your saved clips: Left/Right choose, press C again to loop the chosen clip, F plays it full once, A plays all saved clips full. While a saved clip loops or plays, press N to jump to the next saved clip at once (it wraps around); the bar counts down to the next clip when playing all. Keys work while VLC is the active window."
+M.INSTRUCTIONS = "Press B at the clip start and B again at the end: VLC loops that part right away. Press N to save it as clip 1, 2, 3... Press C to open your saved clips: Left/Right choose, press C again to loop the chosen clip, F plays it full once, A plays all saved clips full. While a saved clip loops or plays, press N to jump to the next saved clip at once (it wraps around); the bar counts down to the next clip when playing all. Click View > FastClip once for each video to start: a newly opened video keeps the bar hidden and its keys off until then. Keys work while VLC is the active window."
 
 local active_dialog = nil
 local request_seq = 0
+local activate_seq = 0
 
 local function open_file(path, mode)
     -- vlc.io.open uses VLC's Unicode-aware file layer.
@@ -446,6 +447,108 @@ function M.write_video_hint(data_dir, uri)
     return M.write_text(data_dir .. "\\video_hint.ini", text)
 end
 
+-- Clicking View > FastClip starts FastClip for the video playing right now.
+function M.write_activate_hint(data_dir, uri)
+    local text_uri = sanitize(uri)
+    if text_uri == "" then
+        return false
+    end
+    activate_seq = activate_seq + 1
+    local now = os.time()
+    local text = "uri=" .. text_uri .. "\nupdated=" .. tostring(now)
+        .. "\nnonce=" .. tostring(now) .. "-" .. tostring(activate_seq) .. "\n"
+    return M.write_text(data_dir .. "\\activate.ini", text)
+end
+
+-- Convert a VLC file:///C:/... URI to the Windows path used in state.ini.
+function M.uri_to_path(uri)
+    local text = sanitize(uri)
+    if text == "" then
+        return ""
+    end
+    local rest = text:match("^[fF][iI][lL][eE]://(.*)$")
+    if not rest then
+        return ""
+    end
+    if rest:match("^[lL][oO][cC][aA][lL][hH][oO][sS][tT]/") then
+        rest = rest:sub(10)
+    elseif rest:sub(1, 1) == "/" then
+        rest = rest:sub(2)
+    else
+        return ""
+    end
+    if not rest:match("^[A-Za-z]:") then
+        return ""
+    end
+    local out = {}
+    local i = 1
+    while i <= #rest do
+        local c = rest:sub(i, i)
+        if c == "%" then
+            local n = tonumber(rest:sub(i + 1, i + 2), 16)
+            if n then
+                out[#out + 1] = string.char(n)
+                i = i + 3
+            else
+                out[#out + 1] = c
+                i = i + 1
+            end
+        elseif c == "/" then
+            out[#out + 1] = "\\"
+            i = i + 1
+        else
+            out[#out + 1] = c
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+function M.same_path(a, b)
+    local left = sanitize(a):gsub("/", "\\"):lower()
+    local right = sanitize(b):gsub("/", "\\"):lower()
+    return left ~= "" and left == right
+end
+
+-- The helper picks up activate.ini on its next tick. Wait briefly for it to
+-- switch to the video in front of us so the panel lists that video's clips
+-- immediately instead of the previous video's clips.
+function M.wait_for_state_video(data_dir, uri, timeout)
+    local expected = M.uri_to_path(uri)
+    local state = M.read_state(data_dir)
+    if expected == "" or M.same_path(sanitize(state.video), expected) then
+        return state
+    end
+    if not M.is_helper_active(state, os.time()) then
+        return state
+    end
+    local mdate = nil
+    local ok_misc, misc = pcall(function()
+        return vlc.misc
+    end)
+    if ok_misc and type(misc) == "table" and type(misc.mdate) == "function" then
+        mdate = misc.mdate
+    end
+    local started = mdate and mdate() or os.clock()
+    local limit = timeout or 0.5
+    while true do
+        local elapsed
+        if mdate then
+            elapsed = (mdate() - started) / 1000000.0
+        else
+            elapsed = os.clock() - started
+        end
+        if elapsed >= limit then
+            break
+        end
+        state = M.read_state(data_dir)
+        if M.same_path(sanitize(state.video), expected) then
+            return state
+        end
+    end
+    return M.read_state(data_dir)
+end
+
 function M.launch_helper(data_dir, pythonw, worker)
     local cmd = 'start "" /B "' .. pythonw .. '" "' .. worker .. '" --data-dir "' .. data_dir .. '"'
     local ok = os.execute(cmd)
@@ -455,7 +558,7 @@ end
 function descriptor()
     return {
         title = "FastClip",
-        version = "1.6",
+        version = "1.7",
         author = "FastClip",
         shortdesc = "Keyboard clipping: B mark/loop, N save, C clip picker",
         capabilities = { "menu" },
@@ -501,8 +604,10 @@ function activate()
     local clip_rows = {}
 
     local function refresh(message)
-        M.write_video_hint(data_dir, M.current_uri())
-        state = M.read_state(data_dir)
+        local uri = M.current_uri()
+        M.write_video_hint(data_dir, uri)
+        M.write_activate_hint(data_dir, uri)
+        state = M.wait_for_state_video(data_dir, uri, 0.5)
         local info = M.describe_state(state, os.time())
         helper_label:set_text(info.helper)
         video_label:set_text(info.video)
@@ -534,7 +639,9 @@ function activate()
             dlg:update()
             return
         end
-        M.write_video_hint(data_dir, M.current_uri())
+        local uri = M.current_uri()
+        M.write_video_hint(data_dir, uri)
+        M.write_activate_hint(data_dir, uri)
         local ok = M.launch_helper(data_dir, pythonw, worker)
         if ok then
             action_label:set_text(message or "Keyboard helper is starting...")

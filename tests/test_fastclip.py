@@ -114,6 +114,16 @@ def make_worker(tmp: Path, now: int = 10):
     return worker, rc, hud, data
 
 
+def activate_worker(worker, data: Path, video=None, updated=None, nonce="test"):
+    """Simulate clicking View > FastClip for a video (writes activate.ini)."""
+    video = video if video is not None else worker.video_path
+    uri = Path(str(video)).as_uri()
+    ts = int(time.time()) if updated is None else updated
+    (data / "activate.ini").write_text(
+        f"uri={uri}\nupdated={ts}\nnonce={nonce}\n", encoding="utf-8")
+    worker.apply_activation_hint()
+
+
 # ---------------------------------------------------------------------------
 # Pure Python helpers
 # ---------------------------------------------------------------------------
@@ -268,6 +278,22 @@ class PureHelperTests(unittest.TestCase):
                          set(fw.HOTKEYS) | set(fw.PICKER_HOTKEYS))
         flag[0] = False
         self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
+
+    def test_hotkey_listener_off_until_video_is_activated(self):
+        import queue as queue_module
+        active = [False]
+        picker = [False]
+        listener = fw.HotkeyListener(queue_module.Queue(),
+                                     picker_state=lambda: picker[0],
+                                     active_state=lambda: active[0])
+        self.assertEqual(listener._desired_hotkeys(), {})
+        active[0] = True
+        self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
+        picker[0] = True
+        self.assertEqual(set(listener._desired_hotkeys()),
+                         set(fw.HOTKEYS) | set(fw.PICKER_HOTKEYS))
+        active[0] = False
+        self.assertEqual(listener._desired_hotkeys(), {})
 
 
 # ---------------------------------------------------------------------------
@@ -897,6 +923,7 @@ class WorkerTests(unittest.TestCase):
     def _loaded_worker(self, tmp, video, clips):
         worker, rc, hud, data = make_worker(tmp)
         worker.on_new_input(str(video))
+        activate_worker(worker, data, video)
         worker.clips = list(clips)
         return worker, rc, hud, data
 
@@ -1135,6 +1162,10 @@ class WorkerTests(unittest.TestCase):
 
         worker.on_new_input(str(video))
         worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"], "")
+        self.assertEqual(worker.snapshot()["activated"], "0")
+        activate_worker(worker, data, video)
+        worker._refresh_bar()
         self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips")
         self.assertEqual(hud.last_bar["color"], "#4ade80")
 
@@ -1368,6 +1399,10 @@ class WorkerTests(unittest.TestCase):
         worker.on_new_input(str(v1))
         self.assertEqual([c.number for c in worker.clips], [1, 2])
         worker.tick()
+        self.assertEqual(hud.last_bar["text"], "")
+        self.assertFalse(worker.video_activated)
+        activate_worker(worker, data, v1)
+        worker.tick()
         self.assertIn("C clips (2)", hud.last_bar["text"])
 
         # Loop clip 2 on video 1, then VLC reports a new video (new input).
@@ -1375,10 +1410,11 @@ class WorkerTests(unittest.TestCase):
         worker.handle_picker_next()   # loops it
         self.assertTrue(worker.preview_active)
         self.assertEqual(worker.last_clip_number, 2)
-        cancelled_before = getattr(hud, "toasts_cancelled", 0)
+        hidden_before = hud.hidden
 
         worker.on_new_input(str(v2))
         self.assertFalse(worker.preview_active)
+        self.assertFalse(worker.video_activated)
         self.assertEqual([c.number for c in worker.clips], [1])
         self.assertEqual((worker.clips[0].start, worker.clips[0].end), (100, 110))
         self.assertIsNone(worker.last_range)
@@ -1388,7 +1424,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.snapshot()["video"], str(v2))
         self.assertEqual(worker.snapshot()["clips_file"],
                          str(fw.clips_file_path(data, str(v2))))
-        self.assertGreaterEqual(getattr(hud, "toasts_cancelled", 0), cancelled_before + 1)
+        self.assertGreaterEqual(hud.hidden, hidden_before + 1)
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "")
+        activate_worker(worker, data, v2)
         worker.tick()
         self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (1)")
         self.assertNotIn("Clip 2", hud.last_bar["text"])
@@ -1396,6 +1435,9 @@ class WorkerTests(unittest.TestCase):
         # A brand new video with no history shows no clips at all.
         worker.on_new_input(str(v3))
         self.assertEqual(worker.clips, [])
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "")
+        activate_worker(worker, data, v3)
         worker.tick()
         self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips")
         self.assertEqual(worker.snapshot()["clips_file"],
@@ -1456,20 +1498,26 @@ class WorkerTests(unittest.TestCase):
             fw.ClipEntry(2, 70, 80, str(tmp / "Clips" / "two - clip 2.mp4")),
         ])
         worker.on_new_input(str(v1))
+        activate_worker(worker, data, v1)
         worker.tick()
         self.assertIn("C clips (1)", hud.last_bar["text"])
 
         # VLC switches to video 2 while the helper is idle; the periodic
-        # `status` poll must pick it up and load video 2's own clips.
+        # `status` poll must pick it up and load video 2's own clips, while
+        # hiding the bar until the panel is clicked for video 2.
         rc.status_new_input = str(v2)
         worker._last_input_poll = 0.0
         worker.tick()
         self.assertGreaterEqual(rc.status_calls, 1)
         self.assertEqual(worker.video_path, str(v2))
+        self.assertFalse(worker.video_activated)
         self.assertEqual([(c.number, c.start, c.end) for c in worker.clips],
                          [(1, 50, 60), (2, 70, 80)])
-        self.assertIn("C clips (2)", hud.last_bar["text"])
+        self.assertEqual(hud.last_bar["text"], "")
         self.assertEqual(worker.snapshot()["video"], str(v2))
+        activate_worker(worker, data, v2)
+        worker.tick()
+        self.assertIn("C clips (2)", hud.last_bar["text"])
 
     def test_save_job_finishing_after_video_switch_keeps_own_history_and_no_toast(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1499,6 +1547,100 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(saved), 1)
         self.assertEqual((saved[0].start, saved[0].end), (10, 25))
         self.assertEqual(fw.load_clips(fw.clips_file_path(data, str(v2))), [])
+
+    def test_new_video_bar_hidden_and_hotkeys_off_until_panel_activation(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        video = tmp / "Fresh.mp4"
+        other = tmp / "Other.mp4"
+        worker.on_new_input(str(video))
+        self.assertFalse(worker.video_activated)
+        self.assertEqual(worker.snapshot()["activated"], "0")
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "")
+        self.assertGreaterEqual(hud.hidden, 1)
+        # Hotkeys do nothing before the extension panel was clicked.
+        rc.now = 10
+        self.assertFalse(worker.dispatch_hotkey(fw.HOTKEY_A))
+        self.assertIsNone(worker.a)
+        self.assertFalse(worker.dispatch_hotkey(fw.HOTKEY_PICKER))
+        self.assertFalse(worker.picker_open)
+
+        # Clicking View > FastClip writes activate.ini for the current video.
+        activate_worker(worker, data, video)
+        self.assertTrue(worker.video_activated)
+        self.assertEqual(worker.snapshot()["activated"], "1")
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips")
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_A))
+        self.assertEqual(worker.a, 10)
+
+        # Opening another video hides everything again until it is activated.
+        worker.on_new_input(str(other))
+        self.assertFalse(worker.video_activated)
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "")
+        self.assertFalse(worker.dispatch_hotkey(fw.HOTKEY_A))
+
+    def test_panel_activation_switches_to_old_video_and_loads_its_saved_clips(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        old = tmp / "[Old] Clip 🤓 - 4K.mp4"
+        other = tmp / "Other.mp4"
+        saved = [
+            fw.ClipEntry(1, 419, 426, str(tmp / "Clips" / "old - clip 1.mp4")),
+            fw.ClipEntry(2, 467, 497, str(tmp / "Clips" / "old - clip 2.mp4")),
+            fw.ClipEntry(3, 501, 505, str(tmp / "Clips" / "old - clip 3.mp4")),
+            fw.ClipEntry(4, 553, 589, str(tmp / "Clips" / "old - clip 4.mp4")),
+            fw.ClipEntry(5, 1047, 1054, str(tmp / "Clips" / "old - clip 5.mp4")),
+        ]
+        fw.save_clips(fw.clips_file_path(data, str(old)), saved)
+        worker.on_new_input(str(other))
+        self.assertEqual(worker.clips, [])
+
+        # Panel clicked while the old video is playing: activate.ini carries
+        # its percent-encoded URI (brackets, spaces, emoji).
+        activate_worker(worker, data, old, nonce="old-1")
+        self.assertEqual(worker.video_path, str(old))
+        self.assertTrue(worker.video_activated)
+        self.assertEqual([(c.number, c.start, c.end) for c in worker.clips],
+                         [(1, 419, 426), (2, 467, 497), (3, 501, 505), (4, 553, 589), (5, 1047, 1054)])
+        self.assertEqual(worker.snapshot()["clips_file"],
+                         str(fw.clips_file_path(data, str(old))))
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips (5)")
+        self.assertIn("FastClip active: [Old] Clip", worker.snapshot()["last_action"])
+
+    def test_stale_activation_from_previous_helper_session_is_ignored(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        video = tmp / "video.mp4"
+        worker.on_new_input(str(video))
+        stale = int(time.time()) - 3600
+        activate_worker(worker, data, video, updated=stale, nonce="old")
+        self.assertFalse(worker.video_activated)
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], "")
+        # A fresh click activates normally.
+        activate_worker(worker, data, video, nonce="new")
+        self.assertTrue(worker.video_activated)
+        worker.tick()
+        self.assertIn("Ready", hud.last_bar["text"])
+
+    def test_tick_polls_activate_file_while_helper_is_running(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        video = tmp / "video.mp4"
+        worker.on_new_input(str(video))
+        self.assertFalse(worker.video_activated)
+        uri = video.as_uri()
+        now = int(time.time())
+        (data / "activate.ini").write_text(
+            f"uri={uri}\nupdated={now}\nnonce=live-1\n", encoding="utf-8")
+        worker._last_activate_check = 0.0
+        worker.tick()
+        self.assertTrue(worker.video_activated)
+        self.assertIn("Ready  |  B start / end = loop  |  C clips", hud.last_bar["text"])
 
     def test_stop_flag_and_quit_state_files(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1639,7 +1781,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "1.6")
+        self.assertEqual(desc.version, "1.7")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -1652,6 +1794,7 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("press C again to loop the chosen clip", g.FastClip.INSTRUCTIONS)
         self.assertIn("A plays all saved clips full", g.FastClip.INSTRUCTIONS)
         self.assertIn("press N to jump to the next saved clip", g.FastClip.INSTRUCTIONS)
+        self.assertIn("Click View > FastClip once for each video to start", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
@@ -1692,6 +1835,19 @@ class LuaPanelTests(unittest.TestCase):
         self.assertNotEqual(first_nonce, second_nonce)
         self.assertFalse(g.FastClip.write_request(str(self.data), "delete", 1))
         self.assertFalse(g.FastClip.write_request(str(self.data), "loop", 0))
+
+        # URI decoding for activate.ini (spaces, brackets, emoji UTF-8 bytes).
+        self.assertEqual(g.FastClip.uri_to_path("file:///C:/Videos/My%20Movie.mp4"),
+                         r"C:\Videos\My Movie.mp4")
+        self.assertEqual(g.FastClip.uri_to_path("file:///C:/Users/Me/Clip%20%F0%9F%A4%93%20%5B1%5D.mp4"),
+                         "C:\\Users\\Me\\Clip 🤓 [1].mp4")
+        self.assertEqual(g.FastClip.uri_to_path("http://example.com/a.mp4"), "")
+        self.assertFalse(g.FastClip.write_activate_hint(str(self.data), ""))
+        self.assertTrue(g.FastClip.write_activate_hint(str(self.data), "file:///C:/Videos/My%20Movie.mp4"))
+        activate = (self.data / "activate.ini").read_text(encoding="utf-8")
+        self.assertIn("uri=file:///C:/Videos/My%20Movie.mp4", activate)
+        self.assertIn("updated=", activate)
+        self.assertIn("nonce=", activate)
 
     def test_active_start_panel_and_controls(self):
         now = int(time.time())
@@ -1910,11 +2066,19 @@ class LuaPanelTests(unittest.TestCase):
         hint = (self.data / "video_hint.ini").read_text(encoding="utf-8")
         self.assertIn("uri=file:///C:/Videos/My%20Movie.mp4", hint)
         self.assertIn("updated=", hint)
-        # Refresh updates the hint when another video is playing.
+        activate = (self.data / "activate.ini").read_text(encoding="utf-8")
+        self.assertIn("uri=file:///C:/Videos/My%20Movie.mp4", activate)
+        first_nonce = [l for l in activate.splitlines() if l.startswith("nonce=")][0]
+        # Refresh updates the hint when another video is playing and activates
+        # that video with a new nonce.
         g.test_uri = "file:///D:/Other/Film.mkv"
         self._click(g.test_dialogs[1], "Refresh Status")
         hint = (self.data / "video_hint.ini").read_text(encoding="utf-8")
         self.assertIn("uri=file:///D:/Other/Film.mkv", hint)
+        activate = (self.data / "activate.ini").read_text(encoding="utf-8")
+        self.assertIn("uri=file:///D:/Other/Film.mkv", activate)
+        second_nonce = [l for l in activate.splitlines() if l.startswith("nonce=")][0]
+        self.assertNotEqual(first_nonce, second_nonce)
         # No input still opens the panel and writes an empty hint.
         g.test_uri = None
         g.activate()

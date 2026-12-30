@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -194,6 +194,30 @@ def read_video_hint(data_dir: Path, max_age: float = 300.0) -> str | None:
     return info[0] if info else None
 
 
+def read_activate_hint_info(data_dir: Path, max_age: float = 300.0) -> tuple[str, int, str] | None:
+    """Read the panel's start signal: clicking View > FastClip for a video.
+
+    Opening the FastClip extension panel writes activate.ini for the video
+    playing right now. A newly opened video stays silent (no bar, no hotkeys)
+    until such a click happens for it.
+    """
+    try:
+        text = (data_dir / "activate.ini").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    values = parse_simple_kv(text)
+    try:
+        updated = int(float(values.get("updated", "0") or 0))
+    except ValueError:
+        return None
+    if updated <= 0 or abs(time.time() - updated) > max_age:
+        return None
+    path = uri_to_path(values.get("uri", ""))
+    if not path:
+        return None
+    return path, updated, values.get("nonce", "")
+
+
 def next_clip_number(clips_dir: Path, stem: str) -> int:
     """Return 1 + the highest existing '<stem> - clip N' number."""
     if not clips_dir.is_dir():
@@ -322,11 +346,12 @@ class HotkeyListener(threading.Thread):
     """Own thread: registers global hotkeys only while VLC is active."""
 
     def __init__(self, events: "queue.Queue[int]", self_pid: int | None = None,
-                 picker_state=None):
+                 picker_state=None, active_state=None):
         super().__init__(name="fastclip-hotkeys", daemon=True)
         self.events = events
         self.self_pid = self_pid if self_pid is not None else os.getpid()
         self.picker_state = picker_state
+        self.active_state = active_state
         self._stop_event = threading.Event()
         self._registered = False
         self._registered_ids: set[int] = set()
@@ -347,6 +372,12 @@ class HotkeyListener(threading.Thread):
         return name.lower() == "vlc.exe"
 
     def _desired_hotkeys(self) -> dict[int, tuple[int, int]]:
+        if self.active_state is not None:
+            try:
+                if not self.active_state():
+                    return {}
+            except Exception:
+                logger.debug("active_state callback failed", exc_info=True)
         desired = dict(HOTKEYS)
         if self.picker_state is not None:
             try:
@@ -385,9 +416,18 @@ class HotkeyListener(threading.Thread):
         if removed:
             names = ", ".join(HOTKEY_NAMES.get(i, str(i)) for i in sorted(removed))
             if not wanted:
-                logger.info("hotkeys unregistered (VLC not foreground)")
+                logger.info("hotkeys unregistered (%s)", self._inactive_reason())
             else:
                 logger.info("hotkeys released: %s", names)
+
+    def _inactive_reason(self) -> str:
+        if self.active_state is not None:
+            try:
+                if not self.active_state():
+                    return "FastClip not started - click View > FastClip"
+            except Exception:
+                pass
+        return "VLC not foreground"
 
     def _unregister(self) -> None:
         if self._registered_ids or self._registered:
@@ -974,6 +1014,9 @@ class FastClipWorker:
         self.rc.on_new_input = self.on_new_input
 
         self.video_path: str | None = None
+        self.video_activated: bool = False
+        self._started_at: float = time.time()
+        self._last_activate_seen: tuple[str, str] | None = None
         self._video_changed_at: float = 0.0
         self.a: int | None = None
         self.last_range: tuple[int, int] | None = None
@@ -999,6 +1042,7 @@ class FastClipWorker:
         self._last_preview_poll = 0.0
         self._last_play_poll = 0.0
         self._last_hint_check = 0.0
+        self._last_activate_check = 0.0
         self._last_input_poll = 0.0
         self._last_request_check = 0.0
         self._request_file = data_dir / "request.ini"
@@ -1042,6 +1086,7 @@ class FastClipWorker:
             "status": self.status,
             "pid": os.getpid(),
             "video": self.video_path or "",
+            "activated": "1" if self.video_activated else "0",
             "phase": self._phase(),
             "a": "" if self.a is None else self.a,
             "a_text": "" if self.a is None else fmt_time(self.a),
@@ -1191,7 +1236,7 @@ class FastClipWorker:
 
     def _bar_hud(self) -> tuple[str, str]:
         """Always-on bar: current state plus only the keys that work right now."""
-        if not self.video_path:
+        if not self.video_path or not self.video_activated:
             return ("", "#4ade80")
         if self.preview_active and self.last_range:
             return self._loop_hud()
@@ -1406,6 +1451,7 @@ class FastClipWorker:
         if path == self.video_path:
             return
         self.video_path = path
+        self.video_activated = False
         self._video_changed_at = time.time()
         self.a = None
         self.last_range = None
@@ -1424,9 +1470,13 @@ class FastClipWorker:
         self.clips = load_clips(self.clips_path)
         self.last_action = "Video: " + os.path.basename(path)
         self.message = "Ready"
-        cancel_toast = getattr(self.hud, "cancel_toast", None)
-        if cancel_toast is not None:
-            cancel_toast()
+        hide_hud = getattr(self.hud, "hide", None)
+        if hide_hud is not None:
+            hide_hud()
+        else:
+            cancel_toast = getattr(self.hud, "cancel_toast", None)
+            if cancel_toast is not None:
+                cancel_toast()
         logger.info("video: %s (%d saved clip(s) listed)", path, len(self.clips))
         self.save_state()
 
@@ -1448,6 +1498,32 @@ class FastClipWorker:
                 return
         logger.info("video from panel hint: %s", path)
         self.on_new_input(path)
+
+    def apply_activation_hint(self) -> None:
+        """Start FastClip for the video the panel was clicked on.
+
+        A newly opened video keeps the bar hidden and its keys off until
+        View > FastClip is clicked for it (the panel writes activate.ini).
+        """
+        info = read_activate_hint_info(self.data_dir)
+        if not info:
+            return
+        path, updated, nonce = info
+        marker = (path, nonce or str(updated))
+        if marker == self._last_activate_seen:
+            return
+        self._last_activate_seen = marker
+        if updated < self._started_at - 5:
+            # Left over from an earlier helper run: never activate by itself.
+            return
+        if path != self.video_path:
+            logger.info("video from panel activation: %s", path)
+            self.on_new_input(path)
+        self.video_activated = True
+        self.last_action = "FastClip active: " + os.path.basename(path)
+        self.message = "Ready"
+        logger.info("panel activation: %s", path)
+        self.save_state()
 
     def _require_video(self) -> bool:
         if not self.video_path:
@@ -1798,6 +1874,36 @@ class FastClipWorker:
             logger.info("preview loop off")
             self.save_state()
 
+    def dispatch_hotkey(self, ident: int) -> bool:
+        """Handle one hotkey press; ignored until the panel started the video."""
+        if not self.video_activated:
+            return False
+        if ident == HOTKEY_A:
+            self.handle_mark()
+        elif ident == HOTKEY_SAVE:
+            self.handle_n_key()
+        elif ident == HOTKEY_CANCEL:
+            self.handle_cancel()
+        elif ident == HOTKEY_PREVIEW:
+            self.handle_toggle_preview()
+        elif ident == HOTKEY_PICKER:
+            self.handle_picker_next()
+        elif ident == HOTKEY_LEFT:
+            self.handle_picker_move(-1)
+        elif ident == HOTKEY_RIGHT:
+            self.handle_picker_move(1)
+        elif ident == HOTKEY_ENTER:
+            self.handle_picker_play("loop")
+        elif ident == HOTKEY_FULL:
+            self.handle_picker_play("full")
+        elif ident == HOTKEY_ALL:
+            self.handle_picker_play("all")
+        elif ident == HOTKEY_CLOSE:
+            self.handle_picker_close()
+        else:
+            return False
+        return True
+
     # -- panel requests --------------------------------------------------
     def poll_request(self) -> None:
         try:
@@ -1820,6 +1926,7 @@ class FastClipWorker:
     def handle_panel_request(self, action: str, number: int) -> None:
         if not self._require_video():
             return
+        self.video_activated = True
         self._close_picker(quiet=True)
         self._stop_clip_play(quiet=True)
         entry = next((clip for clip in self.clips if clip.number == number), None)
@@ -1923,6 +2030,9 @@ class FastClipWorker:
     def tick(self) -> None:
         now = time.monotonic()
         self.check_jobs()
+        if now - self._last_activate_check >= 0.1:
+            self._last_activate_check = now
+            self.apply_activation_hint()
         if now - self._last_request_check >= 0.2:
             self._last_request_check = now
             self.poll_request()
@@ -2069,15 +2179,15 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
         logger.debug("initial probe did not return a position", exc_info=True)
 
     events: "queue.Queue[int]" = queue.Queue()
-    hotkeys = HotkeyListener(events, picker_state=lambda: worker.picker_open)
+    hotkeys = HotkeyListener(events, picker_state=lambda: worker.picker_open,
+                             active_state=lambda: worker.video_activated)
     hotkeys.start()
     worker.status = "running"
     worker.last_action = "Keyboard clipping ready"
     worker.message = "Ready"
     worker.apply_video_hint()
+    worker.apply_activation_hint()
     worker.save_state()
-    worker.toast("FastClip ready  |  B start / end = loop  |  N save  |  C clips  |  V stop",
-                 color="#4ade80", duration=2.4)
 
     if hotkeys.registration_error:
         logger.warning("hotkey problem: %s", hotkeys.registration_error)
@@ -2094,28 +2204,7 @@ def run_worker(data_dir: Path, settings: dict, no_hud: bool = False) -> int:
                     ident = events.get_nowait()
                 except queue.Empty:
                     break
-                if ident == HOTKEY_A:
-                    worker.handle_mark()
-                elif ident == HOTKEY_SAVE:
-                    worker.handle_n_key()
-                elif ident == HOTKEY_CANCEL:
-                    worker.handle_cancel()
-                elif ident == HOTKEY_PREVIEW:
-                    worker.handle_toggle_preview()
-                elif ident == HOTKEY_PICKER:
-                    worker.handle_picker_next()
-                elif ident == HOTKEY_LEFT:
-                    worker.handle_picker_move(-1)
-                elif ident == HOTKEY_RIGHT:
-                    worker.handle_picker_move(1)
-                elif ident == HOTKEY_ENTER:
-                    worker.handle_picker_play("loop")
-                elif ident == HOTKEY_FULL:
-                    worker.handle_picker_play("full")
-                elif ident == HOTKEY_ALL:
-                    worker.handle_picker_play("all")
-                elif ident == HOTKEY_CLOSE:
-                    worker.handle_picker_close()
+                worker.dispatch_hotkey(ident)
             # Drain status changes from VLC.
             try:
                 rc.pump(0.0)

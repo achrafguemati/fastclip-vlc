@@ -53,8 +53,13 @@ Saved clips are written beside the video in a `Clips` folder, named:
 - **Every video has its own clip list.** The saved-clip history is keyed by the
   video's full path (`%LOCALAPPDATA%\FastClip\clips-<hash>.tsv`), so opening a
   different video in VLC immediately reloads the list for that video and clears
-  any loop, picker or selection from the previous one. A new video with no
-  saved clips shows `Ready  |  B start / end = loop  |  C clips` (no old clips).
+  any loop, picker or selection from the previous one.
+- **A newly opened video stays silent until you click View > FastClip.**
+  Switching to another video hides the bar, releases the hotkeys and cancels
+  old messages. Click **View > FastClip** once for that video to show the bar
+  and turn the keys back on; its saved clips load at the same time (so a video
+  you clipped earlier gets its clip list back as soon as you open the panel on
+  it). Until then VLC keeps its normal keyboard behaviour.
 - The installer also switches VLC to a single instance (`one-instance=1`,
   `one-instance-when-started-from-file=1`, `playlist-enqueue=0`): double-clicking
   another video plays it in the same FastClip-enabled VLC window. Without that,
@@ -78,8 +83,9 @@ Extensions**). The panel shows:
 Saved clips are remembered per video in `%LOCALAPPDATA%\FastClip`. After saving
 a new clip, press **Refresh Status** to add it to the list.
 
-The panel starts the hidden keyboard helper automatically when it opens. On
-screen, a **slim always-on bar** sits at the top centre of the active VLC
+The panel starts the hidden keyboard helper automatically when it opens, and
+opening (or refreshing) the panel starts FastClip for the video currently
+playing. On screen, a **slim always-on bar** sits at the top centre of the active VLC
 window (about 30 px tall, translucent, click-through and never taking focus).
 It hides itself when VLC is not the foreground window and comes back by
 itself when you return. The left side shows the current state in colour; the
@@ -126,9 +132,12 @@ VLC loads its Lua extensions and `vlcrc` settings at startup.
 
 ## Use
 
-1. Play a local video in VLC.
-2. Open **View > FastClip** once. The helper starts and the panel shows
-   `Helper: ACTIVE`. You can close the panel; the helper keeps running.
+1. Play a local video in VLC. Nothing is shown and FastClip keys are off until
+   you start it for this video.
+2. Open **View > FastClip** once. The helper starts, the bar appears and the
+   panel shows `Helper: ACTIVE` with this video's saved clips (if any). You can
+   close the panel; the helper keeps running. When you open another video,
+   click **View > FastClip** once for that video to start again.
 3. Press **B** at the clip start, then **B** at the clip end. VLC jumps back
    to A and plays that range on loop.
 4. Press **N** if you want to save it. The loop keeps playing; the bar turns
