@@ -1,0 +1,190 @@
+# FastClip - keyboard looping and clipping for VLC 3
+
+FastClip lets you mark a clip with two presses of **B**, loops that part of the
+video immediately in VLC, and saves it only if you press **N**. Saved clips are
+listed inside the VLC panel so you can replay or jump back to them.
+
+## Keys
+
+All keys are single unmodified letters - no Shift, Ctrl or Alt.
+
+| Key | What it does |
+| --- | --- |
+| **B** | First press marks the **start** at the current time. Press **B** again at the end to mark the range and **start looping A-B in VLC**. The clip is **not saved** yet. |
+| **N** | Save the marked or looping clip as the next numbered file: clip 1, clip 2, clip 3... The loop keeps playing and the on-screen bar turns green. **While a saved clip is looping or playing full/all, N = next saved clip** (jumps at once and wraps around). While the picker is open, N moves the selection to the next clip. |
+| **M** | Replay the last marked or saved clip on loop. Press **M** again to stop looping. |
+| **C** | Open the saved-clip picker on the last/newest saved clip. Press **C** again to **loop the highlighted clip right away** - no Enter needed. |
+| **Left / Right** | While the picker is open: choose the previous / next saved clip (wraps around). |
+| **F** | While the picker is open: play the highlighted clip **fully once**, then normal playback continues. |
+| **A** | While the picker is open: play **all saved clips fully in order** (clip 1, 2, 3...), then normal playback continues. |
+| **V** or **Esc** | Close the picker. While a full/all playback is running, **V** stops it and normal playback continues. |
+| **V** | Stop the loop. An unsaved mark is discarded; a saved clip stays in the list. With no loop, **V** clears a pending start. |
+
+The picker keys (**Left / Right / F / A / Esc**) are only grabbed while the
+picker is open, so arrows, **F** (fullscreen), **A** (aspect), Enter and **Esc**
+keep their normal VLC meaning the rest of the time. Enter still works as an
+alias for **C** while the picker is open. If nothing is
+playing or the video is paused, the picker and **B** resume playback
+automatically.
+
+- **B** marks a new clip any time. If a loop is running, pressing **B** stops
+  it and discards any unsaved mark. Saved clips are never deleted.
+- The two **B** presses use VLC's whole-second playback position, so wait until
+  the time changes before pressing **B** the second time.
+- Hotkeys are registered only while VLC (or the FastClip on-screen bar) is the
+  foreground window. Other applications keep normal typing.
+- Because the keys are plain letters, while VLC is in front they belong to
+  FastClip. Use **Stop Helper** in the panel if you need to type inside a VLC
+  dialog.
+
+## Where clips go
+
+Saved clips are written beside the video in a `Clips` folder, named:
+
+```
+<video folder>\Clips\<video name> - clip 1.<same extension as the video>
+<video folder>\Clips\<video name> - clip 2.<same extension as the video>
+```
+
+- Clips use ffmpeg stream copy (`-c copy`): fast and no quality loss, cut at
+  the nearest keyframe, and kept in the source container/extension.
+- Numbering checks files already in the folder and continues after the highest
+  number. A failed save can be retried with **N** without skipping a number.
+
+## VLC panel
+
+Open **View > FastClip** (on some VLC builds: **Tools > Plugins and
+Extensions**). The panel shows:
+
+- the current video, a pending start time, whether a clip is looping, saving
+  or saved, and the clips folder;
+- the helper status and plain-language error text;
+- **Start Keyboard Clipping**, **Refresh Status**, **Open Clips Folder**,
+  **Stop Helper**, **Close**;
+- **Saved clips for this video (newest first)**, up to 6 rows, each with:
+  - **Loop** - replay that clip's A-B loop in VLC;
+  - **Jump** - jump to that clip's start and continue normal playback.
+
+Saved clips are remembered per video in `%LOCALAPPDATA%\FastClip`. After saving
+a new clip, press **Refresh Status** to add it to the list.
+
+The panel starts the hidden keyboard helper automatically when it opens. On
+screen, a **slim always-on bar** sits at the top centre of the active VLC
+window (about 30 px tall, translucent, click-through and never taking focus).
+It hides itself when VLC is not the foreground window and comes back by
+itself when you return. The left side shows the current state in colour; the
+right side shows **only the keys that work right now**, for example:
+
+- `Ready  |  B start / end = loop  |  C clips (2)`
+- `Start A 00:42  |  B again = end + loop  |  V cancel`
+- `Loop 00:42 - 00:58  |  N save  |  V cancel  |  B new start`
+- `Saving clip 3  |  loop 00:42 - 00:58  |  V stop`
+- `Loop clip 3 SAVED  |  00:42 - 00:58  |  N next  |  V stop  |  B new`
+- `Clip 3 saved  00:42 - 00:58  |  M replay  |  C clips (3)  |  B new`
+- `Marked  00:42 - 00:58  |  M replay loop  |  N save  |  V discard`
+- `Pick clip 2/3  |  #2  00:42 - 00:58  |  Left/Right  |  C loop  |  F full  |  A all  |  V close`
+- `Playing clip #2 FULL  |  00:42 - 00:58  |  ends in 7s  |  N next  |  V stop`
+- `Playing all clips 2/3  |  clip #2  00:42 - 00:58  |  next in 7s  |  N next  |  V stop`
+
+Short messages (saved, jumped, errors) appear on the same bar for a moment and
+then the persistent bar returns automatically.
+
+## Install
+
+Requirements: VLC 3.0.x 64-bit on Windows, Python 3.10+ (with `pythonw.exe`),
+ffmpeg available on `PATH` or set in settings, and the Pause Click plugin
+already configured if you want click-to-pause.
+
+From this folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The installer:
+
+1. Copies `fastclip_worker.py` to `%LOCALAPPDATA%\FastClip\`.
+2. Copies `lua\fastclip.lua` to `%APPDATA%\vlc\lua\extensions\fastclip.lua`.
+3. Writes `%LOCALAPPDATA%\FastClip\config.ini` with the real `pythonw.exe`.
+4. Backs up `vlcrc` and enables VLC's local remote control by changing
+   `extraintf=pause_click` to `extraintf=pause_click:rc` and setting
+   `rc-host=127.0.0.1:42121` and `rc-quiet=1`.
+
+**Fully quit VLC (Ctrl+Q or close every VLC window) and reopen it** before
+using the new version. Reinstalling files while VLC is running is not enough:
+VLC loads its Lua extensions and `vlcrc` settings at startup.
+
+## Use
+
+1. Play a local video in VLC.
+2. Open **View > FastClip** once. The helper starts and the panel shows
+   `Helper: ACTIVE`. You can close the panel; the helper keeps running.
+3. Press **B** at the clip start, then **B** at the clip end. VLC jumps back
+   to A and plays that range on loop.
+4. Press **N** if you want to save it. The loop keeps playing; the bar turns
+   green with the clip number.
+5. Press **V** to stop the loop, or **B** to start a new mark.
+6. Press **M** to replay the last marked or saved clip any time.
+7. Press **C** to open saved clips: **Left / Right** (or **N**) choose, press
+   **C** again to loop the highlighted clip, **F** plays it fully once, **A**
+   plays all saved clips fully in order, **V** or **Esc** closes the picker.
+8. While a saved clip is looping or playing, press **N** to jump to the next
+   saved clip immediately (wraps around). During full/all playback the bar
+   counts down to the automatic next clip; **N** skips the wait.
+9. In the panel, use **Loop** or **Jump** on a saved clip row. Press
+   **Refresh Status** after saving new clips.
+
+## Settings
+
+Optional file `%LOCALAPPDATA%\FastClip\settings.ini`:
+
+```ini
+[fastclip]
+port=42121
+ffmpeg=ffmpeg
+output_folder=Clips
+hud=1
+```
+
+- `port` must match `rc-host` in `vlcrc`.
+- `ffmpeg` can be a full path to `ffmpeg.exe`.
+- `output_folder` is relative to the video's folder.
+- `hud=0` hides the on-screen bar. FastClip never plays beep sounds.
+
+Runtime state is kept in `%LOCALAPPDATA%\FastClip` (`fastclip.log`,
+`state.ini`, `clips-*.tsv`, `request.ini`, `video_hint.ini`, `job-*.log`).
+The helper exits by itself when VLC closes.
+
+## Troubleshooting
+
+- **Helper not active** - open **View > FastClip** and click **Start Keyboard
+  Clipping**. Check `%LOCALAPPDATA%\FastClip\fastclip.log`.
+- **"VLC remote control is not reachable"** - the `vlcrc` settings are not
+  active. Confirm `extraintf=pause_click:rc`, `rc-host=127.0.0.1:42121` and
+  `rc-quiet=1`, then fully restart VLC.
+- **Hotkeys do nothing** - make sure the VLC video window is in front (not a
+  browser or Explorer). Look for `hotkeys registered` in `fastclip.log`. If it
+  says a key could not be registered, another program is using that letter as
+  a global hotkey.
+- **Clip failed** - check `fastclip.log` and the `job-N.log` file; the clip
+  stays marked and unsaved so **N** can be pressed again after fixing ffmpeg.
+- **Playback is paused when marking** - pressing **B** (or **M** / panel
+  **Loop** / **Jump**) resumes VLC automatically. If the position still cannot
+  advance, press Space in VLC to play, then press **B** at the clip end.
+- **Saved clip duration differs slightly / cuts not frame-exact** - stream copy
+  cuts on keyframes. Use a re-encoding tool if frame-exact cuts are required.
+
+## Uninstall
+
+1. In VLC, click **Stop Helper** and close VLC.
+2. Delete `%APPDATA%\vlc\lua\extensions\fastclip.lua`.
+3. Delete `%LOCALAPPDATA%\FastClip`.
+4. In `%APPDATA%\vlc\vlcrc`, change `extraintf=pause_click:rc` back to
+   `extraintf=pause_click`, or restore the backup
+   `vlcrc.before-fastclip-*` made by the installer. Restart VLC.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```

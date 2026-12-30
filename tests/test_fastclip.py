@@ -1,0 +1,1878 @@
+"""Tests for the FastClip helper and VLC panel.
+
+Run from the fastclip-vlc folder:  python -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import fastclip_worker as fw  # noqa: E402
+
+try:
+    from lupa import LuaRuntime
+except ImportError:  # Lua panel tests are skipped if lupa is missing
+    LuaRuntime = None
+
+
+# ---------------------------------------------------------------------------
+# Helper test doubles
+# ---------------------------------------------------------------------------
+
+class FakeRc:
+    def __init__(self, now=0):
+        self.now = now
+        self.seeks = []
+        self.on_new_input = None
+        self.last_uri = None
+        self.paused = False
+
+    def get_time(self):
+        return self.now
+
+    def seek(self, seconds):
+        self.seeks.append(seconds)
+
+    def resume_if_paused(self):
+        if not self.paused:
+            return False
+        self.paused = False
+        return True
+
+
+class FakeHud:
+    def __init__(self):
+        self.shows = []
+        self.hidden = 0
+        self.ticks = 0
+        self.last_bar = None
+
+    def show(self, text, color="#4ade80", sticky=False, duration=2.8):
+        self.shows.append({"text": text, "color": color, "sticky": sticky, "duration": duration})
+
+    def set_bar(self, text, color="#4ade80"):
+        self.last_bar = {"text": text, "color": color}
+
+    def tick(self):
+        self.ticks += 1
+
+    def hide(self):
+        self.hidden += 1
+
+    def close(self):
+        pass
+
+
+class FakePopen:
+    def __init__(self, cmd, **kwargs):
+        self.cmd = list(cmd)
+        self.kwargs = kwargs
+        self.returncode = None
+        Path(cmd[-1]).write_bytes(b"fake clip bytes")
+
+    def poll(self):
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = -1
+
+
+def make_worker(tmp: Path, now: int = 10):
+    data = tmp / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    rc = FakeRc(now)
+    hud = FakeHud()
+    settings = {"port": 42121, "ffmpeg": "ffmpeg", "output_folder": "Clips", "hud": "1"}
+    worker = fw.FastClipWorker(data, settings, rc, hud)
+    return worker, rc, hud, data
+
+
+# ---------------------------------------------------------------------------
+# Pure Python helpers
+# ---------------------------------------------------------------------------
+
+class PureHelperTests(unittest.TestCase):
+    def test_uri_to_path_decodes_windows_file_uris(self):
+        self.assertEqual(
+            fw.uri_to_path("file:///C:/Users/Me/My%20Video.mp4"),
+            r"C:\Users\Me\My Video.mp4",
+        )
+        self.assertEqual(
+            fw.uri_to_path("file://localhost/D:/Movies/Clip%231.mkv"),
+            r"D:\Movies\Clip#1.mkv",
+        )
+        self.assertEqual(
+            fw.uri_to_path("file:///C:/%D9%85%D9%82%D8%B7%D8%B9.mp4"),
+            "C:\\" + "مقطع.mp4",
+        )
+        self.assertIsNone(fw.uri_to_path("http://example.com/a.mp4"))
+        self.assertIsNone(fw.uri_to_path(""))
+        self.assertIsNone(fw.uri_to_path("file:///relative/path.mp4"))
+
+    def test_fmt_time(self):
+        self.assertEqual(fw.fmt_time(0), "00:00")
+        self.assertEqual(fw.fmt_time(5), "00:05")
+        self.assertEqual(fw.fmt_time(65), "01:05")
+        self.assertEqual(fw.fmt_time(3661), "01:01:01")
+        self.assertEqual(fw.fmt_time(-3), "00:00")
+
+    def test_next_clip_number_uses_highest_existing(self):
+        clips = Path(tempfile.mkdtemp())
+        self.assertEqual(fw.next_clip_number(clips, "Movie"), 1)
+        for name in [
+            "Movie - clip 1.mp4",
+            "Movie - clip 7.mkv",
+            "Movie - clip 10.mp4",
+            "Movie - clip 15.mp4.bak",
+            "Movie - clip x.mp4",
+            "Movie - clip 3.tmp",
+            "Other - clip 99.mp4",
+            "Movie.mp4",
+        ]:
+            (clips / name).write_bytes(b"x")
+        self.assertEqual(fw.next_clip_number(clips, "Movie"), 11)
+        (clips / "Movie - clip 12.mp4").mkdir()
+        self.assertEqual(fw.next_clip_number(clips, "Movie"), 11)  # folders ignored
+
+    def test_clip_paths_and_numbered_name(self):
+        clips_dir, stem, ext, display = fw.clip_paths(
+            r"C:\Videos\Holiday Day 1.mkv", "Clips"
+        )
+        self.assertEqual(clips_dir, Path(r"C:\Videos\Clips"))
+        self.assertEqual(stem, "Holiday Day 1")
+        self.assertEqual(ext, ".mkv")
+        self.assertEqual(display, r"C:\Videos\Clips")
+        self.assertEqual(
+            fw.numbered_clip_path(clips_dir, stem, ext, 4),
+            Path(r"C:\Videos\Clips\Holiday Day 1 - clip 4.mkv"),
+        )
+
+    def test_load_settings_reads_ini_and_falls_back(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "settings.ini").write_text(
+            "[fastclip]\nport=43000\nffmpeg=C:\\Tools\\ffmpeg.exe\noutput_folder=My Clips\nhud=0\n",
+            encoding="utf-8",
+        )
+        values = fw.load_settings(tmp)
+        self.assertEqual(values["port"], 43000)
+        self.assertEqual(values["ffmpeg"], r"C:\Tools\ffmpeg.exe")
+        self.assertEqual(values["output_folder"], "My Clips")
+        self.assertEqual(values["hud"], "0")
+        self.assertNotIn("beeps", values)
+        (tmp / "settings.ini").write_text("[fastclip]\nport=not-a-number\n", encoding="utf-8")
+        self.assertEqual(fw.load_settings(tmp)["port"], fw.DEFAULT_PORT)
+        empty = Path(tempfile.mkdtemp())
+        self.assertEqual(fw.load_settings(empty)["port"], fw.DEFAULT_PORT)
+
+    def test_no_beep_sounds_remain(self):
+        self.assertFalse(hasattr(fw.FastClipWorker, "beep"))
+        self.assertNotIn("beeps", fw.load_settings(Path(tempfile.mkdtemp())))
+        source = (ROOT / "fastclip_worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("winsound", source)
+        self.assertNotIn("Beep(", source)
+
+    def test_video_hint_is_fresh_and_uses_uri_to_path(self):
+        tmp = Path(tempfile.mkdtemp())
+        hint = tmp / "video_hint.ini"
+        hint.write_text(
+            "uri=file:///C:/Videos/My%20Movie.mp4\nupdated=" + str(int(time.time())) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(fw.read_video_hint(tmp), r"C:\Videos\My Movie.mp4")
+        hint.write_text("uri=file:///C:/Videos/Old.mp4\nupdated=1\n", encoding="utf-8")
+        self.assertIsNone(fw.read_video_hint(tmp))
+        hint.write_text("uri=http://example.com/a.mp4\nupdated=" + str(int(time.time())) + "\n", encoding="utf-8")
+        self.assertIsNone(fw.read_video_hint(tmp))
+        (tmp / "video_hint.ini").unlink()
+        self.assertIsNone(fw.read_video_hint(tmp))
+
+    def test_worker_falls_back_to_panel_video_hint(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, data = make_worker(tmp)
+        (data / "video_hint.ini").write_text(
+            "uri=file:///C:/Videos/My%20Movie.mp4\nupdated=" + str(int(time.time())) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(worker.video_path)
+        worker.tick()
+        self.assertEqual(worker.video_path, r"C:\Videos\My Movie.mp4")
+        self.assertEqual(worker.snapshot()["video"], r"C:\Videos\My Movie.mp4")
+        # A fresh RC event wins over a stale hint.
+        (data / "video_hint.ini").write_text(
+            "uri=file:///C:/Videos/Old.mp4\nupdated=" + str(int(time.time())) + "\n",
+            encoding="utf-8",
+        )
+        worker.on_new_input(r"D:\New\Clip.mkv")
+        worker.apply_video_hint()
+        self.assertEqual(worker.video_path, r"D:\New\Clip.mkv")
+
+    def test_hotkeys_are_single_unmodified_keys(self):
+        self.assertEqual(fw.HOTKEYS, {
+            fw.HOTKEY_A: (0, ord("B")),
+            fw.HOTKEY_SAVE: (0, ord("N")),
+            fw.HOTKEY_CANCEL: (0, ord("V")),
+            fw.HOTKEY_PREVIEW: (0, ord("M")),
+            fw.HOTKEY_PICKER: (0, ord("C")),
+        })
+        self.assertEqual(fw.PICKER_HOTKEYS, {
+            fw.HOTKEY_LEFT: (0, 0x25),
+            fw.HOTKEY_RIGHT: (0, 0x27),
+            fw.HOTKEY_ENTER: (0, 0x0D),
+            fw.HOTKEY_FULL: (0, ord("F")),
+            fw.HOTKEY_ALL: (0, ord("A")),
+            fw.HOTKEY_CLOSE: (0, 0x1B),
+        })
+        for mods, _vk in list(fw.HOTKEYS.values()) + list(fw.PICKER_HOTKEYS.values()):
+            self.assertEqual(mods, 0)
+        self.assertEqual(fw.HOTKEY_NAMES[fw.HOTKEY_PICKER], "C")
+        self.assertEqual(fw.HOTKEY_NAMES[fw.HOTKEY_LEFT], "Left")
+        # Picker-only keys must not be grabbed while the picker is closed, so
+        # arrows, Enter, F (fullscreen), A (aspect) and Esc keep working in VLC.
+        for ident in fw.PICKER_HOTKEYS:
+            self.assertNotIn(ident, fw.HOTKEYS)
+
+    def test_hotkey_listener_adds_picker_keys_only_while_picker_open(self):
+        import queue as queue_module
+        flag = [False]
+        listener = fw.HotkeyListener(queue_module.Queue(), picker_state=lambda: flag[0])
+        self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
+        flag[0] = True
+        self.assertEqual(set(listener._desired_hotkeys()),
+                         set(fw.HOTKEYS) | set(fw.PICKER_HOTKEYS))
+        flag[0] = False
+        self.assertEqual(set(listener._desired_hotkeys()), set(fw.HOTKEYS))
+
+
+# ---------------------------------------------------------------------------
+# RC client against a fake VLC oldrc TCP server
+# ---------------------------------------------------------------------------
+
+class FakeRcServer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.received = []
+        self.trigger_new_input = False
+        self.close_client = False
+        self.paused = False
+        self.ready = threading.Event()
+
+    def run(self):
+        self.listener.settimeout(5)
+        try:
+            conn, _ = self.listener.accept()
+        except OSError:
+            return
+        self.ready.set()
+        conn.setblocking(False)
+        conn.sendall(b"status change: ( new input: file:///C:/Videos/My%20Movie.mp4 )\n")
+        buf = b""
+        while not self.close_client:
+            if self.trigger_new_input:
+                self.trigger_new_input = False
+                conn.sendall(b"status change: ( new input: file:///D:/Other/Clip%20Two.mkv )\n")
+            readable, _, _ = select.select([conn], [], [], 0.03)
+            if readable:
+                try:
+                    data = conn.recv(4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    cmd = raw.decode("utf-8", "replace").strip()
+                    self.received.append(cmd)
+                    if cmd == "get_time":
+                        conn.sendall(b"status change: ( time: 7s )\n7\n")
+                    elif cmd == "get_length":
+                        conn.sendall(b"123\n")
+                    elif cmd == "seek 5.2":
+                        conn.sendall(b"seek: returned 0 (no error)\n")
+                    elif cmd == "get_title":
+                        conn.sendall(b"status change: ( audio volume: 0 )\nMy Movie.mp4\n")
+                    elif cmd == "status":
+                        if self.paused:
+                            conn.sendall(b"status change: ( pause state: 4 )\nType 'pause' to continue.\nstatus: returned 0 (no error)\n")
+                        else:
+                            conn.sendall(b"status change: ( play state: 3 )\nstatus: returned 0 (no error)\n")
+                    elif cmd == "pause":
+                        self.paused = not self.paused
+                        conn.sendall(b"pause: returned 0 (no error)\n")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        self.listener.close()
+
+
+class RcClientTests(unittest.TestCase):
+    def test_rc_commands_and_new_input_notifications(self):
+        server = FakeRcServer()
+        server.start()
+        events = []
+        client = fw.RcClient("127.0.0.1", server.port, timeout=0.5)
+        client.on_new_input = events.append
+        try:
+            self.assertTrue(client.connect(attempts=2))
+            self.assertTrue(server.ready.wait(2))
+            self.assertEqual(client.get_time(), 7)
+            self.assertIn(r"C:\Videos\My Movie.mp4", events)
+            client.seek(5.2)
+            self.assertEqual(client.get_length(), 123)
+            self.assertEqual(client.get_title(), "My Movie.mp4")
+            self.assertEqual(client.status(), "status: returned 0 (no error)")
+            self.assertIn("seek 5.2", server.received)
+
+            server.trigger_new_input = True
+            deadline = time.monotonic() + 2
+            while len(events) < 2 and time.monotonic() < deadline:
+                client.pump(0.1)
+            self.assertIn(r"D:\Other\Clip Two.mkv", events)
+
+            server.close_client = True
+            deadline = time.monotonic() + 2
+            closed = False
+            while time.monotonic() < deadline:
+                try:
+                    client.pump(0.1)
+                except fw.RcError:
+                    closed = True
+                    break
+            self.assertTrue(closed, "client should notice VLC closed the connection")
+        finally:
+            client.close()
+            server.close_client = True
+            server.join(timeout=2)
+
+    def test_pause_state_detection_and_resume(self):
+        client = fw.RcClient("127.0.0.1", 1)
+        client._observe("status change: ( pause state: 4 )")
+        self.assertTrue(client.paused)
+        client._observe("status change: ( play state: 3 )")
+        self.assertFalse(client.paused)
+
+        server = FakeRcServer()
+        server.start()
+        client = fw.RcClient("127.0.0.1", server.port, timeout=0.5)
+        try:
+            self.assertTrue(client.connect(attempts=2))
+            self.assertTrue(server.ready.wait(2))
+            server.paused = True
+            self.assertTrue(client.resume_if_paused())
+            self.assertFalse(server.paused)
+            self.assertFalse(client.paused)
+            self.assertIn("pause", server.received)
+            self.assertFalse(client.resume_if_paused())
+        finally:
+            client.close()
+            server.close_client = True
+            server.join(timeout=2)
+
+    def test_connect_failure_returns_false(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        client = fw.RcClient("127.0.0.1", port, timeout=0.2)
+        self.assertFalse(client.connect(attempts=1))
+        self.assertFalse(client.connect(attempts=2, delay=0.01))
+
+
+# ---------------------------------------------------------------------------
+# Worker behaviour
+# ---------------------------------------------------------------------------
+
+class WorkerTests(unittest.TestCase):
+    def _mark(self, worker, rc, start, end):
+        rc.now = start
+        worker.handle_mark()
+        rc.now = end
+        worker.handle_mark()
+
+    def _save(self, worker, Popen=FakePopen):
+        with mock.patch.object(fw.shutil, "which", return_value=r"C:\ffmpeg.exe"), \
+             mock.patch.object(fw.subprocess, "Popen", Popen):
+            worker.handle_save_clip()
+
+    def test_b_b_marks_and_loops_then_n_saves_numbered_clip(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "Holiday.mkv"
+        worker, rc, hud, data = make_worker(tmp)
+        worker.on_new_input(str(video))
+        self.assertEqual(worker.snapshot()["video"], str(video))
+        self.assertTrue((data / "state.ini").is_file())
+
+        # First B marks only the start; nothing loops yet.
+        rc.now = 10
+        worker.handle_mark()
+        self.assertEqual(worker.a, 10)
+        self.assertFalse(worker.preview_active)
+        self.assertIn("A = 00:10", hud.shows[-1]["text"])
+        self.assertIn("press B at the clip end", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "start")
+        self.assertEqual(worker.snapshot()["a_text"], "00:10")
+
+        # Second B completes the mark and starts looping right away.
+        rc.now = 25
+        worker.handle_mark()
+        self.assertIsNone(worker.a)
+        self.assertEqual(worker.last_range, (10, 25))
+        self.assertTrue(worker.preview_active)
+        self.assertFalse(worker.last_saved)
+        self.assertEqual(rc.seeks, [10])
+        self.assertTrue(hud.shows[-1]["sticky"])
+        self.assertIn("Loop 00:10 - 00:25", hud.shows[-1]["text"])
+        self.assertIn("N save", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "looping")
+        self.assertEqual(worker.snapshot()["last_saved"], "0")
+        self.assertEqual(worker.snapshot()["last_clip"], "")
+        self.assertEqual(worker.snapshot()["preview"], "1")
+
+        # Wrapping the loop seeks back to the start once the end is reached.
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        rc.now = 25
+        worker.tick()
+        self.assertEqual(rc.seeks, [10, 10])
+        rc.now = 17
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        worker.tick()
+        self.assertEqual(rc.seeks, [10, 10])
+
+        # N saves the marked range; it is not saved until ffmpeg finishes.
+        self._save(worker)
+        clip1 = video.parent / "Clips" / "Holiday - clip 1.mkv"
+        self.assertEqual(len(worker.jobs), 1)
+        job = worker.jobs[0]
+        self.assertEqual((job.start, job.end, job.output), (10, 25, clip1))
+        self.assertEqual(job.cmd[:3], [r"C:\ffmpeg.exe", "-hide_banner", "-loglevel"])
+        self.assertEqual(job.cmd[job.cmd.index("-ss") + 1], "10")
+        self.assertEqual(job.cmd[job.cmd.index("-to") + 1], "25")
+        self.assertIn("-c", job.cmd)
+        self.assertEqual(job.cmd[-1], str(clip1))
+        self.assertIsNone(worker.a, "N does not start a new mark")
+        self.assertTrue(worker.preview_active, "loop keeps playing while saving")
+        self.assertIn("Saving clip 1", hud.shows[-1]["text"])
+        self.assertTrue(hud.shows[-1]["sticky"])
+        self.assertEqual(worker.snapshot()["saving"], "1")
+        self.assertEqual(worker.snapshot()["last_clip"], "")
+
+        worker.tick()
+        self.assertEqual(worker.jobs, [])
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.snapshot()["last_clip"], 1)
+        self.assertEqual(worker.snapshot()["last_saved"], "1")
+        self.assertEqual(worker.snapshot()["saving"], "")
+        self.assertEqual(worker.snapshot()["last_file"], str(clip1))
+        self.assertIn("Loop clip 1 SAVED", hud.shows[-1]["text"])
+        self.assertTrue(hud.shows[-1]["sticky"])
+        self.assertEqual(len(worker.clips), 1)
+        self.assertEqual((worker.clips[0].number, worker.clips[0].start, worker.clips[0].end), (1, 10, 25))
+        tsv = Path(worker.snapshot()["clips_file"]).read_text(encoding="utf-8")
+        self.assertIn("1\t10\t25\t" + str(clip1), tsv)
+
+        # N again while this clip is already saved does not save a duplicate.
+        self._save(worker)
+        self.assertEqual(worker.jobs, [])
+        self.assertIn("already saved", hud.shows[-1]["text"])
+        self.assertNotEqual(hud.shows[-1]["color"], "#60a5fa")
+
+    def test_b_same_second_keeps_start_and_reports_frozen_playback(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "video.mp4"))
+        rc.now = 10
+        worker.handle_mark()
+        clock = [0.0]
+        with mock.patch.object(fw.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(fw.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            worker.handle_mark()  # still at 10 the whole wait window
+        self.assertEqual(worker.a, 10)
+        self.assertFalse(worker.preview_active)
+        self.assertIn("Playback is still at 00:10", worker.message)
+        self.assertIn("press Space to play", worker.message)
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+        rc.now = 11
+        worker.handle_mark()
+        self.assertEqual(worker.last_range, (10, 11))
+        self.assertTrue(worker.preview_active)
+
+    def test_quick_second_b_waits_for_time_to_advance(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "video.mp4"))
+        rc.now = 10
+        worker.handle_mark()
+        with mock.patch.object(fw.time, "sleep", side_effect=lambda _s: setattr(rc, "now", 11)):
+            worker.handle_mark()
+        self.assertIsNone(worker.a)
+        self.assertEqual(worker.last_range, (10, 11))
+        self.assertTrue(worker.preview_active)
+
+    def test_b_auto_resumes_paused_video(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "video.mp4"))
+        rc.now = 9
+        rc.paused = True
+        worker.handle_mark()
+        self.assertFalse(rc.paused, "first B must resume a paused video")
+        self.assertEqual(worker.a, 9)
+        self.assertIn("video was paused - playing now", hud.shows[-1]["text"])
+        self.assertIn("resumed playback", worker.last_action)
+        rc.now = 13
+        worker.handle_mark()
+        self.assertEqual(worker.last_range, (9, 13))
+        self.assertTrue(worker.preview_active)
+        self.assertFalse(rc.paused)
+
+    def test_m_and_panel_jump_also_resume_paused_video(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        video = tmp / "video.mp4"
+        worker.on_new_input(str(video))
+        self._mark(worker, rc, 10, 25)
+        self._save(worker)
+        worker.tick()
+        worker.stop_preview(quiet=True)
+        rc.paused = True
+        worker.handle_toggle_preview()
+        self.assertFalse(rc.paused)
+        self.assertTrue(worker.preview_active)
+        worker.stop_preview(quiet=True)
+        rc.paused = True
+        worker.handle_panel_request("jump", 1)
+        self.assertFalse(rc.paused)
+        self.assertEqual(rc.seeks[-1], 10)
+
+    def test_n_requires_finished_mark_and_video(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.handle_mark()
+        self.assertIn("No local video", worker.message)
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+        worker.on_new_input(str(tmp / "video.mp4"))
+        self._save(worker)
+        self.assertIn("Press B twice to mark a clip first", worker.message)
+        self.assertEqual(worker.jobs, [])
+        rc.now = 10
+        worker.handle_mark()
+        self._save(worker)
+        self.assertIn("Press B at the clip end first", worker.message)
+        self.assertEqual(worker.jobs, [])
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.a, 10)
+
+    def test_m_replays_marked_loop_and_refuses_pending_start(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "video.mp4"))
+        worker.handle_toggle_preview()
+        self.assertIn("Press B twice to mark a clip first", worker.message)
+        self.assertFalse(worker.preview_active)
+
+        self._mark(worker, rc, 10, 20)
+        self.assertTrue(worker.preview_active)  # B-B already loops
+        self.assertEqual(rc.seeks, [10])
+
+        # M toggles the active loop off; the unsaved mark stays saveable.
+        worker.handle_toggle_preview()
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.last_range, (10, 20))
+        self.assertFalse(worker.last_saved)
+        self.assertIn("Loop stopped", hud.shows[-1]["text"])
+        self.assertIn("N save", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "marked")
+
+        # M again replays that marked range.
+        worker.handle_toggle_preview()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(rc.seeks, [10, 10])
+        self.assertIn("Loop 00:10 - 00:20", hud.shows[-1]["text"])
+        self.assertTrue(hud.shows[-1]["sticky"])
+
+        # While a new start is pending, M explains what to do instead.
+        worker.handle_cancel()  # stop loop + discard unsaved mark
+        rc.now = 30
+        worker.handle_mark()
+        worker.handle_toggle_preview()
+        self.assertFalse(worker.preview_active)
+        self.assertIn("Press B at the clip end", worker.message)
+        self.assertEqual(worker.a, 30)
+
+    def test_v_stops_loop_and_discards_or_keeps_saved_clips(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "video.mp4"))
+        worker.handle_cancel()
+        self.assertIn("Nothing to cancel", hud.shows[-1]["text"])
+
+        # Pending start: V clears it.
+        rc.now = 7
+        worker.handle_mark()
+        worker.handle_cancel()
+        self.assertIsNone(worker.a)
+        self.assertIn("Start cleared", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "idle")
+
+        # Active loop over an unsaved mark: V stops and discards it.
+        self._mark(worker, rc, 10, 20)
+        self.assertTrue(worker.preview_active)
+        worker.handle_cancel()
+        self.assertFalse(worker.preview_active)
+        self.assertIsNone(worker.last_range)
+        self.assertFalse(worker.last_saved)
+        self.assertIn("discarded", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "idle")
+
+        # Save a clip, then loop and stop it with V: the saved clip remains.
+        self._mark(worker, rc, 10, 20)
+        self._save(worker)
+        worker.tick()
+        self.assertTrue(worker.last_saved)
+        self.assertTrue(worker.preview_active)
+        worker.handle_cancel()
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.last_range, (10, 20))
+        self.assertTrue(worker.last_saved)
+        self.assertIn("clip 1 is saved", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "saved")
+
+        # Saving but not looping: V has nothing to cancel and keeps the clip.
+        worker.handle_cancel()
+        self.assertEqual(worker.last_range, (10, 20))
+        self.assertTrue(worker.last_saved)
+        self.assertIn("Nothing to cancel", hud.shows[-1]["text"])
+
+        # M still replays the saved clip after V removed the loop.
+        worker.handle_toggle_preview()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(rc.seeks[-1], 10)
+        self.assertIn("Loop clip 1 SAVED", hud.shows[-1]["text"])
+
+    def test_b_starts_new_mark_and_replaces_unsaved_clip(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, _hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "video.mp4"))
+        self._mark(worker, rc, 10, 20)
+        self.assertTrue(worker.preview_active)
+
+        # B during an unsaved loop stops it, discards the mark, starts new A.
+        rc.now = 30
+        worker.handle_mark()
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.a, 30)
+        self.assertIsNone(worker.last_range)
+        self.assertEqual(worker.snapshot()["phase"], "start")
+        self.assertIn("A = 00:30", worker.snapshot()["a_text"] and "A = " + worker.snapshot()["a_text"])
+
+        # Finish the new mark, save it, then start another with B while looping.
+        rc.now = 35
+        worker.handle_mark()
+        self.assertEqual(worker.last_range, (30, 35))
+        self._save(worker)
+        worker.tick()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_range, (30, 35))  # deltas bug check: saved loop kept
+
+        rc.now = 40
+        worker.handle_mark()
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.a, 40)
+        self.assertEqual(worker.last_range, (30, 35), "saved range stays until the new one is finished")
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.snapshot()["phase"], "start")
+        rc.now = 42
+        worker.handle_mark()
+        self.assertEqual(worker.last_range, (40, 42))
+        self.assertFalse(worker.last_saved)
+        self.assertTrue(worker.preview_active)
+
+    def test_panel_requests_loop_jump_and_clip_history_persists(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        worker, rc, hud, data = make_worker(tmp)
+        worker.on_new_input(str(video))
+        self._mark(worker, rc, 10, 25)
+        self._save(worker)
+        worker.tick()
+        self._mark(worker, rc, 25, 40)
+        self._save(worker)
+        worker.tick()
+        self.assertEqual([(c.number, c.start, c.end) for c in worker.clips], [(1, 10, 25), (2, 25, 40)])
+
+        # History is reloaded for the same video in a fresh helper instance.
+        worker2, rc2, hud2, _ = make_worker(tmp)
+        worker2.on_new_input(str(video))
+        self.assertEqual([(c.number, c.start, c.end) for c in worker2.clips], [(1, 10, 25), (2, 25, 40)])
+
+        # A loop request starts looping that clip immediately.
+        rc.seeks.clear()
+        (data / "request.ini").write_text("action=loop\nnumber=1\nnonce=t-1\n", encoding="utf-8")
+        worker._last_request_check = 0
+        worker.tick()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_range, (10, 25))
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.last_clip_number, 1)
+        self.assertEqual(rc.seeks[-1], 10)
+        self.assertIn("Loop clip 1 SAVED", hud.shows[-1]["text"])
+
+        # The same nonce is ignored, so a stale file cannot retrigger.
+        seeks_before = list(rc.seeks)
+        worker._last_request_check = 0
+        worker.tick()
+        self.assertEqual(rc.seeks, seeks_before)
+
+        # A jump request seeks to the clip start and stops the loop.
+        (data / "request.ini").write_text("action=jump\nnumber=2\nnonce=t-2\n", encoding="utf-8")
+        worker._last_request_check = 0
+        worker.tick()
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(rc.seeks[-1], 25)
+        self.assertIn("Jumped to clip 2 start (00:25)", hud.shows[-1]["text"])
+
+        # An unknown clip number is reported instead of guessed.
+        (data / "request.ini").write_text("action=loop\nnumber=99\nnonce=t-3\n", encoding="utf-8")
+        worker._last_request_check = 0
+        worker.tick()
+        self.assertIn("not in this video's saved list", worker.message)
+        self.assertFalse(worker.preview_active)
+
+    def test_failed_save_keeps_loop_unsaved_and_n_can_retry(self):
+        class FailingPopen(FakePopen):
+            def __init__(self, cmd, **kwargs):
+                self.cmd = list(cmd)
+                self.kwargs = kwargs
+                self.returncode = None
+                handle = kwargs.get("stderr")
+                if hasattr(handle, "write"):
+                    handle.write(b"Invalid data found when processing input\n")
+                    handle.flush()
+
+            def poll(self):
+                if self.returncode is None:
+                    self.returncode = 1
+                return self.returncode
+
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(video))
+        self._mark(worker, rc, 10, 20)
+        self._save(worker, Popen=FailingPopen)
+        worker.tick()
+        self.assertFalse(worker.last_saved)
+        self.assertEqual(worker.last_range, (10, 20))
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.clips, [])
+        self.assertEqual(worker.message, "Invalid data found when processing input")
+        self.assertIn("failed", hud.shows[-1]["text"])
+        self.assertEqual(hud.shows[-1]["color"], "#f87171")
+
+        # Retrying N succeeds and advances to the next number.
+        self._save(worker)
+        worker.tick()
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.last_clip_number, 1)
+        self.assertEqual(len(worker.clips), 1)
+
+    def test_concurrent_saves_reserve_next_clip_number(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        worker, rc, _hud, _data = make_worker(tmp)
+        worker.on_new_input(str(video))
+
+        self._mark(worker, rc, 10, 20)
+        self._save(worker)
+        self.assertEqual(worker.jobs[0].number, 1)
+        # Start a new mark while clip 1 is still saving.
+        rc.now = 20
+        worker.handle_mark()
+        rc.now = 30
+        worker.handle_mark()
+        self._save(worker)
+        self.assertEqual([job.number for job in worker.jobs], [1, 2])
+        worker.tick()
+        self.assertEqual(len(worker.clips), 2)
+        self.assertEqual([c.number for c in worker.clips], [1, 2])
+
+    def test_new_video_resets_points_history_and_preview(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, _hud, _data = make_worker(tmp)
+        worker.on_new_input(str(tmp / "one.mp4"))
+        self._mark(worker, rc, 10, 20)
+        self._save(worker)
+        worker.tick()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(len(worker.clips), 1)
+        worker.on_new_input(str(tmp / "one.mp4"))  # repeated event ignored
+        self.assertEqual(worker.last_range, (10, 20))
+        worker.on_new_input(str(tmp / "two.mp4"))
+        self.assertIsNone(worker.a)
+        self.assertIsNone(worker.last_range)
+        self.assertFalse(worker.last_saved)
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.clips, [])
+        self.assertEqual(worker.snapshot()["video"], str(tmp / "two.mp4"))
+        self.assertEqual(worker.snapshot()["phase"], "idle")
+
+    def test_custom_output_folder_and_missing_ffmpeg(self):
+        tmp = Path(tempfile.mkdtemp())
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.settings["output_folder"] = "My Clips"
+        worker.settings["ffmpeg"] = "missing-ffmpeg-xyz"
+        worker.on_new_input(str(tmp / "video.mp4"))
+        self._mark(worker, rc, 1, 3)
+        with mock.patch.object(fw.shutil, "which", return_value=None):
+            worker.handle_save_clip()
+        self.assertIn("ffmpeg was not found", worker.message)
+        self.assertEqual(worker.jobs, [])
+        self.assertEqual(worker.last_range, (1, 3))
+        self.assertFalse(worker.last_saved)
+
+        # With ffmpeg present the custom folder is used and created on save.
+        worker.settings["ffmpeg"] = "ffmpeg"
+        self._save(worker)
+        self.assertEqual(worker.jobs[0].output.parent, tmp / "My Clips")
+        self.assertTrue((tmp / "My Clips").is_dir())
+
+    def _loaded_worker(self, tmp, video, clips):
+        worker, rc, hud, data = make_worker(tmp)
+        worker.on_new_input(str(video))
+        worker.clips = list(clips)
+        return worker, rc, hud, data
+
+    def test_c_opens_picker_arrows_choose_and_second_c_loops(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 25, 40, r"C:\Clips\video - clip 2.mp4"),
+            fw.ClipEntry(3, 45, 60, r"C:\Clips\video - clip 3.mp4"),
+        ]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+
+        # C opens the picker on the newest saved clip and shows the key help.
+        worker.handle_picker_next()
+        self.assertTrue(worker.picker_open)
+        self.assertEqual(worker.picker_index, 2)
+        self.assertEqual(worker.snapshot()["phase"], "picking")
+        self.assertEqual(worker.snapshot()["picker"], "1")
+        self.assertEqual(worker.snapshot()["picker_clip"], 3)
+        text = hud.shows[-1]["text"]
+        self.assertIn("Pick clip 3/3", text)
+        self.assertIn("#3  00:45 - 01:00", text)
+        for part in ["Left/Right", "C loop", "F full", "A all", "V close"]:
+            self.assertIn(part, text)
+        self.assertNotIn("Enter", text)
+        self.assertTrue(hud.shows[-1]["sticky"])
+        self.assertEqual(rc.seeks, [])
+
+        # Opening the picker does not move or play anything by itself.
+        self.assertEqual(worker.last_range, None)
+
+        # A second C loops the highlighted (newest) clip at once - no Enter.
+        worker.handle_picker_next()
+        self.assertFalse(worker.picker_open)
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_range, (45, 60))
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.last_clip_number, 3)
+        self.assertEqual(rc.seeks, [45])
+        self.assertIn("Loop clip 3 SAVED", hud.shows[-1]["text"])
+        self.assertTrue(hud.shows[-1]["sticky"])
+        self.assertIn("Looping clip 3", worker.snapshot()["last_action"])
+        self.assertEqual(worker.snapshot()["phase"], "looping")
+
+        # Reopen: starts on the last used clip (#3). Right wraps to clip 1,
+        # Left wraps back to clip 3, arrows move both ways and never seek.
+        worker.stop_preview(quiet=True)
+        worker.handle_picker_next()
+        self.assertTrue(worker.picker_open)
+        self.assertEqual(worker.picker_index, 2)
+        worker.handle_picker_move(1)
+        self.assertEqual(worker.picker_index, 0)
+        self.assertIn("Pick clip 1/3", hud.shows[-1]["text"])
+        worker.handle_picker_move(-1)
+        self.assertEqual(worker.picker_index, 2)
+        worker.handle_picker_move(-1)
+        self.assertEqual(worker.picker_index, 1)
+        self.assertEqual(rc.seeks, [45])
+
+        # Choosing with Right/Left then C loops that saved clip immediately.
+        worker.handle_picker_move(-1)  # clip 1 (index 0) from index 1
+        self.assertEqual(worker.picker_index, 0)
+        worker.handle_picker_next()    # C = play the pick
+        self.assertEqual(worker.last_range, (10, 25))
+        self.assertEqual(worker.last_clip_number, 1)
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(rc.seeks, [45, 10])
+        self.assertIn("Loop clip 1 SAVED", hud.shows[-1]["text"])
+
+        # V closes the picker without starting playback.
+        worker.stop_preview(quiet=True)
+        worker.handle_picker_next()
+        self.assertTrue(worker.picker_open)
+        worker.handle_cancel()
+        self.assertFalse(worker.picker_open)
+        self.assertFalse(worker.preview_active)
+        self.assertIn("Clip picker closed", hud.shows[-1]["text"])
+
+        # C with no saved clips explains how to make one.
+        empty_tmp = Path(tempfile.mkdtemp())
+        empty, _rc, empty_hud, _data = make_worker(empty_tmp)
+        empty.on_new_input(str(empty_tmp / "empty.mp4"))
+        empty.handle_picker_next()
+        self.assertFalse(empty.picker_open)
+        self.assertIn("No saved clips yet", empty_hud.shows[-1]["text"])
+
+    def test_picker_f_plays_one_clip_full_then_continues(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+        ]
+        worker, rc, hud, _data = self._loaded_worker(tmp, video, clips)
+        worker.handle_picker_next()  # opens on newest #2
+        worker.handle_picker_play("full")
+        self.assertFalse(worker.picker_open)
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.clip_play_mode, "full")
+        self.assertEqual(rc.seeks, [30])
+        self.assertEqual(worker.last_range, (30, 40))
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.last_clip_number, 2)
+        self.assertEqual(worker.snapshot()["phase"], "playing_full")
+        self.assertEqual(worker.snapshot()["play_mode"], "full")
+        self.assertEqual(worker.snapshot()["play_clip"], 2)
+        self.assertIn("Playing clip #2 FULL", hud.shows[-1]["text"])
+        self.assertTrue(hud.shows[-1]["sticky"])
+
+        worker.clip_play_guard_until = 0
+        worker._last_play_poll = 0
+        rc.now = 35
+        worker.tick()
+        self.assertEqual(worker.clip_play_mode, "full")
+        self.assertEqual(rc.seeks, [30])
+
+        # At the clip end playback simply continues - no seek, no loop.
+        worker.clip_play_guard_until = 0
+        worker._last_play_poll = 0
+        rc.now = 40
+        worker.tick()
+        self.assertEqual(worker.clip_play_mode, "")
+        self.assertEqual(rc.seeks, [30])
+        self.assertIn("Played clip #2 full", hud.shows[-1]["text"])
+        self.assertIn("playback continues", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "saved")
+        self.assertEqual(worker.last_range, (30, 40))
+
+    def test_picker_a_plays_all_clips_full_in_order_and_v_stops(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+            fw.ClipEntry(3, 50, 60, r"C:\Clips\video - clip 3.mp4"),
+        ]
+        worker, rc, hud, _data = self._loaded_worker(tmp, video, clips)
+        worker.handle_picker_next()  # opens on newest; A always starts from clip 1
+        worker.handle_picker_play("all")
+        self.assertEqual(worker.clip_play_mode, "all")
+        self.assertEqual([c.number for c in worker.clip_play_entries], [1, 2, 3])
+        self.assertEqual(rc.seeks, [10])
+        self.assertEqual(worker.last_range, (10, 25))
+        self.assertIn("Playing all clips 1/3", hud.shows[-1]["text"])
+        self.assertIn("clip #1", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["play_pos"], 1)
+        self.assertEqual(worker.snapshot()["play_total"], 3)
+
+        def tick_at(now):
+            worker.clip_play_guard_until = 0
+            worker._last_play_poll = 0
+            rc.now = now
+            worker.tick()
+
+        tick_at(20)
+        self.assertEqual(rc.seeks, [10])
+        tick_at(25)  # clip 1 reached end -> jump to clip 2
+        self.assertEqual(rc.seeks, [10, 30])
+        self.assertEqual(worker.clip_play_index, 1)
+        self.assertEqual(worker.last_range, (30, 40))
+        self.assertEqual(worker.last_clip_number, 2)
+        self.assertIn("Playing all clips 2/3", hud.shows[-1]["text"])
+        self.assertIn("clip #2", hud.shows[-1]["text"])
+        tick_at(40)  # clip 2 reached end -> jump to clip 3
+        self.assertEqual(rc.seeks, [10, 30, 50])
+        self.assertEqual(worker.clip_play_index, 2)
+        self.assertIn("Playing all clips 3/3", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["play_mode"], "all")
+        self.assertEqual(worker.snapshot()["phase"], "playing_all")
+
+        tick_at(60)  # last clip finished -> normal playback continues
+        self.assertEqual(worker.clip_play_mode, "")
+        self.assertEqual(rc.seeks, [10, 30, 50])
+        self.assertEqual(worker.last_action, "Played all 3 clips fully")
+        self.assertIn("Played all 3 clips fully", hud.shows[-1]["text"])
+        self.assertIn("playback continues", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "saved")
+        self.assertEqual(worker.snapshot()["play_mode"], "")
+
+        # V stops an active all-clips run without seeking or clearing saves.
+        worker.handle_picker_next()
+        worker.handle_picker_play("all")
+        self.assertEqual(worker.clip_play_mode, "all")
+        seeks_before = list(rc.seeks)
+        worker.handle_cancel()
+        self.assertEqual(worker.clip_play_mode, "")
+        self.assertEqual(rc.seeks, seeks_before)
+        self.assertIn("Clip playback stopped", hud.shows[-1]["text"])
+        self.assertEqual(worker.snapshot()["phase"], "saved")
+
+    def test_b_and_panel_requests_leave_picker_and_full_playback(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4")]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+
+        # B while the picker is open closes it and starts a new mark.
+        worker.handle_picker_next()
+        self.assertTrue(worker.picker_open)
+        rc.now = 70
+        worker.handle_mark()
+        self.assertFalse(worker.picker_open)
+        self.assertEqual(worker.a, 70)
+        self.assertEqual(worker.snapshot()["phase"], "start")
+        worker.handle_cancel()  # clear pending start
+        self.assertIsNone(worker.a)
+
+        # A panel jump stops full playback and seeks as requested.
+        worker.handle_picker_next()
+        worker.handle_picker_play("full")
+        self.assertEqual(worker.clip_play_mode, "full")
+        (data / "request.ini").write_text("action=jump\nnumber=1\nnonce=panel-1\n", encoding="utf-8")
+        worker._last_request_check = 0
+        worker.tick()
+        self.assertEqual(worker.clip_play_mode, "")
+        self.assertEqual(rc.seeks[-1], 10)
+        self.assertFalse(worker.preview_active)
+
+        # M while all-clips playback is active switches to looping last clip.
+        worker.handle_picker_next()
+        worker.handle_picker_play("all")
+        self.assertEqual(worker.clip_play_mode, "all")
+        worker.handle_toggle_preview()
+        self.assertEqual(worker.clip_play_mode, "")
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_range, (10, 25))
+
+    def test_persistent_bar_text_tracks_every_state(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        worker, rc, hud, data = make_worker(tmp)
+        # No video yet -> the bar asks to be hidden.
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"], "")
+
+        worker.on_new_input(str(video))
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"], "Ready  |  B start / end = loop  |  C clips")
+        self.assertEqual(hud.last_bar["color"], "#4ade80")
+
+        worker.clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+        ]
+        worker._refresh_bar()
+        self.assertIn("C clips (2)", hud.last_bar["text"])
+
+        # Start marked -> only B again / V cancel are useful.
+        rc.now = 50
+        worker.handle_mark()
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"],
+                         "Start A 00:50  |  B again = end + loop  |  V cancel")
+        self.assertEqual(hud.last_bar["color"], "#fbbf24")
+
+        # Ended with B -> unsaved loop hints, updated via worker.tick too.
+        rc.now = 60
+        worker.handle_mark()
+        self.assertTrue(worker.preview_active)
+        worker.tick()
+        self.assertIn("N save", hud.last_bar["text"])
+        self.assertIn("V cancel", hud.last_bar["text"])
+        self.assertEqual(hud.last_bar["color"], "#c084fc")
+        self.assertEqual(hud.last_bar["text"], worker._loop_hud()[0])
+
+        # Saved loop -> saved-loop bar; then idle with the last clip kept.
+        worker.preview_active = False
+        worker.last_saved = True
+        worker.last_clip_number = 1
+        worker.last_range = (10, 25)
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"],
+                         "Loop clip 1 SAVED  |  00:10 - 00:25  |  V stop  |  B new"
+                         if worker.preview_active else
+                         "Clip 1 saved  00:10 - 00:25  |  M replay  |  C clips (2)  |  B new")
+        self.assertEqual(hud.last_bar["text"],
+                         "Clip 1 saved  00:10 - 00:25  |  M replay  |  C clips (2)  |  B new")
+
+        # Picker open -> the picker's own key hints become the bar.
+        worker.handle_picker_next()
+        self.assertTrue(worker.picker_open)
+        worker.tick()
+        self.assertEqual(hud.last_bar["text"], worker._picker_hud()[0])
+        self.assertIn("Pick clip", hud.last_bar["text"])
+        self.assertEqual(hud.last_bar["color"], "#60a5fa")
+        worker.handle_picker_close()
+
+        # Full playback -> playback hints in the bar.
+        worker.clip_play_mode = "full"
+        worker.clip_play_entries = [worker.clips[0]]
+        worker.clip_play_index = 0
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["color"], "#38bdf8")
+        self.assertIn("Playing clip #1 FULL", hud.last_bar["text"])
+
+        # New video without video_path (stopped) -> bar hidden again.
+        worker.video_path = ""
+        worker._refresh_bar()
+        self.assertEqual(hud.last_bar["text"], "")
+
+    def test_n_next_while_looping_saved_clip_advances_and_wraps(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+            fw.ClipEntry(3, 50, 60, r"C:\Clips\video - clip 3.mp4"),
+        ]
+        worker, rc, hud, _data = self._loaded_worker(tmp, video, clips)
+        # C opens on newest (#3); Left -> #2; C again loops #2.
+        worker.handle_picker_next()
+        worker.handle_picker_move(-1)
+        worker.handle_picker_next()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_clip_number, 2)
+        self.assertEqual(rc.seeks, [30])
+        self.assertIn("Loop clip 2 SAVED", hud.shows[-1]["text"])
+        self.assertIn("N next", hud.shows[-1]["text"])
+
+        # N jumps to the next saved clip at once and keeps looping.
+        worker.handle_n_key()
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(worker.last_clip_number, 3)
+        self.assertEqual(worker.last_range, (50, 60))
+        self.assertEqual(rc.seeks, [30, 50])
+        self.assertIn("Loop clip 3 SAVED", hud.shows[-1]["text"])
+        self.assertIn("Next clip", worker.snapshot()["last_action"])
+        self.assertEqual(worker.snapshot()["last_clip"], 3)
+
+        # N again wraps from the last clip back to clip 1.
+        worker.handle_n_key()
+        self.assertEqual(worker.last_clip_number, 1)
+        self.assertEqual(worker.last_range, (10, 25))
+        self.assertEqual(rc.seeks, [30, 50, 10])
+        self.assertIn("Loop clip 1 SAVED", hud.shows[-1]["text"])
+        # Loop wrap still works at the new clip's timer end.
+        worker.preview_guard_until = 0
+        worker._last_preview_poll = 0
+        rc.now = 25
+        worker.tick()
+        self.assertEqual(rc.seeks[-1], 10)
+
+        # M toggles the loop off; the last clip stays selected/saved.
+        worker.handle_toggle_preview()
+        self.assertFalse(worker.preview_active)
+        self.assertEqual(worker.last_clip_number, 1)
+
+    def test_n_still_saves_when_the_loop_is_unsaved(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "Holiday.mkv"
+        worker, rc, hud, _data = make_worker(tmp)
+        worker.on_new_input(str(video))
+        rc.now = 10
+        worker.handle_mark()
+        rc.now = 25
+        worker.handle_mark()
+        self.assertTrue(worker.preview_active)
+        self.assertFalse(worker.last_saved)
+        with mock.patch.object(fw.shutil, "which", return_value=r"C:\ffmpeg.exe"), \
+             mock.patch.object(fw.subprocess, "Popen", FakePopen):
+            worker.handle_n_key()
+        self.assertEqual(len(worker.jobs), 1)
+        self.assertIn("Saving clip 1", hud.shows[-1]["text"])
+        worker.tick()
+        self.assertTrue(worker.last_saved)
+        self.assertIn("Loop clip 1 SAVED", hud.shows[-1]["text"])
+
+    def test_n_in_picker_moves_to_next_clip_without_closing(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+            fw.ClipEntry(3, 50, 60, r"C:\Clips\video - clip 3.mp4"),
+        ]
+        worker, rc, hud, _data = self._loaded_worker(tmp, video, clips)
+        worker.handle_picker_next()  # opens on newest (#3 -> index 2)
+        worker.handle_n_key()        # N = next -> wraps to clip 1 (index 0)
+        self.assertTrue(worker.picker_open)
+        self.assertEqual(worker.picker_index, 0)
+        worker.handle_n_key()
+        self.assertEqual(worker.picker_index, 1)
+        self.assertEqual(rc.seeks, [])
+        self.assertIn("Pick clip 2/3", hud.shows[-1]["text"])
+
+    def test_n_next_during_full_play_and_countdown_timer(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 40, r"C:\Clips\video - clip 2.mp4"),
+            fw.ClipEntry(3, 50, 60, r"C:\Clips\video - clip 3.mp4"),
+        ]
+        worker, rc, hud, _data = self._loaded_worker(tmp, video, clips)
+        worker.handle_picker_next()           # open on #3 (index 2)
+        worker.handle_picker_move(-1)         # -> #2
+        worker.handle_picker_move(-1)         # -> #1
+        worker.handle_picker_play("full")
+        self.assertEqual(worker.clip_play_mode, "full")
+        self.assertEqual(rc.seeks, [10])
+        self.assertEqual(worker.clip_play_time, 10)
+        text = hud.shows[-1]["text"]
+        self.assertIn("Playing clip #1 FULL", text)
+        self.assertIn("ends in 15s", text)
+        self.assertIn("N next", text)
+
+        # N skips the timer and continues full playback with the next clip.
+        worker.handle_n_key()
+        self.assertEqual(worker.clip_play_mode, "all")
+        self.assertEqual(worker.clip_play_index, 1)
+        self.assertEqual(worker.last_clip_number, 2)
+        self.assertEqual(rc.seeks, [10, 30])
+        self.assertEqual(worker.clip_play_time, 30)
+        text = hud.shows[-1]["text"]
+        self.assertIn("Playing all clips 2/3", text)
+        self.assertIn("next in 10s", text)
+        self.assertIn("N next", text)
+
+        # N skips to clip 3, then wraps back to clip 1.
+        worker.handle_n_key()
+        self.assertEqual(worker.last_clip_number, 3)
+        self.assertEqual(rc.seeks[-1], 50)
+        self.assertIn("next in 10s", hud.shows[-1]["text"])
+        worker.handle_n_key()
+        self.assertEqual(worker.clip_play_index, 0)
+        self.assertEqual(rc.seeks[-1], 10)
+        self.assertIn("Playing all clips 1/3", hud.shows[-1]["text"])
+
+        # The countdown follows VLC's clock and auto-advance still fires on time.
+        def tick_at(now):
+            worker.clip_play_guard_until = 0
+            worker._last_play_poll = 0
+            rc.now = now
+            worker.tick()
+
+        tick_at(18)
+        self.assertEqual(worker.clip_play_mode, "all")
+        self.assertEqual(worker.clip_play_index, 0)
+        self.assertIn("next in 7s", hud.last_bar["text"])
+        tick_at(25)  # timer end -> next clip automatically
+        self.assertEqual(worker.clip_play_index, 1)
+        self.assertEqual(worker.last_clip_number, 2)
+        self.assertEqual(rc.seeks[-1], 30)
+        self.assertIn("Playing all clips 2/3", hud.last_bar["text"])
+        self.assertIn("next in 10s", hud.last_bar["text"])
+        tick_at(33)
+        self.assertIn("next in 7s", hud.last_bar["text"])
+
+        # V still stops the playback.
+        worker.handle_cancel()
+        self.assertEqual(worker.clip_play_mode, "")
+        self.assertIsNone(worker.clip_play_time)
+
+    def test_stop_flag_and_quit_state_files(self):
+        tmp = Path(tempfile.mkdtemp())
+        fw.write_quit_state(tmp, "stopped", "Stopped from the VLC panel")
+        text = (tmp / "state.ini").read_text(encoding="utf-8")
+        self.assertIn("status=stopped", text)
+        self.assertIn("message=Stopped from the VLC panel", text)
+        self.assertIn("last_saved=0", text)
+        self.assertIn("clips_file=", text)
+        # Values with newlines are sanitised to one line.
+        (tmp / "state.ini").unlink()
+        fw.write_quit_state(tmp, "error", "line one\nline two")
+        text = (tmp / "state.ini").read_text(encoding="utf-8")
+        self.assertIn("message=line one line two", text)
+
+
+# ---------------------------------------------------------------------------
+# Lua panel (lupa + minimal fake VLC)
+# ---------------------------------------------------------------------------
+
+FAKE_VLC_LUA = r'''
+vlc = {}
+test_dialogs = {}
+test_commands = {}
+test_deactivated = 0
+
+function vlc.dialog(title)
+    local d = { title = title, labels = {}, buttons = {}, shown = false, updates = 0, deleted = false }
+    function d:add_label(text, ...)
+        local label = { text = tostring(text) }
+        function label:set_text(value) self.text = tostring(value) end
+        function label:get_text() return self.text end
+        self.labels[#self.labels + 1] = label
+        return label
+    end
+    function d:add_button(name, fn, ...)
+        -- Six rows reuse the names "Loop" and "Jump"; keep each button in its
+        -- own slot so tests can click a specific row.
+        local key = name
+        local n = 2
+        while self.buttons[key] ~= nil do
+            key = name .. "#" .. n
+            n = n + 1
+        end
+        self.buttons[key] = fn
+    end
+    function d:show() self.shown = true end
+    function d:update() self.updates = self.updates + 1 end
+    function d:delete() self.deleted = true end
+    test_dialogs[#test_dialogs + 1] = d
+    return d
+end
+
+function vlc.deactivate()
+    test_deactivated = test_deactivated + 1
+end
+
+vlc.io = { open = io.open }
+
+test_uri = nil
+vlc.input = {}
+function vlc.input.item()
+    if test_uri and test_uri ~= "" then
+        return { uri = function() return test_uri end }
+    end
+    return nil
+end
+
+function fake_register_command(cmd)
+    test_commands[#test_commands + 1] = cmd
+end
+
+local real_getenv = os.getenv
+os.getenv = function(name)
+    local value = py_getenv(name)
+    if value ~= nil then return value end
+    return real_getenv(name)
+end
+os.execute = function(cmd)
+    fake_register_command(curl_arg_placeholder)
+    return 0
+end
+'''
+
+
+@unittest.skipIf(LuaRuntime is None, "lupa is not installed")
+class LuaPanelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.data = self.tmp / "data"
+        self.data.mkdir()
+        self.worker = self.data / "fastclip_worker.py"
+        self.worker.write_text("# fake worker\n", encoding="utf-8")
+        self.pythonw = self.tmp / "pythonw.exe"
+        self.pythonw.write_bytes(b"fake")
+        (self.data / "config.ini").write_text(f"pythonw={self.pythonw}\n", encoding="utf-8")
+        self.env = {
+            "FASTCLIP_VLC_DATA_DIR": str(self.data),
+            "FASTCLIP_PYTHONW": str(self.pythonw),
+        }
+        self.lua = self._load_lua(self.env)
+
+    def _load_lua(self, env):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.globals().py_getenv = lambda key: env.get(key)
+        fake = FAKE_VLC_LUA.replace("curl_arg_placeholder", "cmd")
+        lua.execute(fake)
+        source = (ROOT / "lua" / "fastclip.lua").read_text(encoding="utf-8")
+        lua.execute(source)
+        return lua
+
+    def _write_state(self, **values):
+        lines = []
+        for key, value in values.items():
+            lines.append(f"{key}={value}")
+        (self.data / "state.ini").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _write_clips(self, entries):
+        clips_file = self.data / "clips-test.tsv"
+        lines = [f"{n}\t{s}\t{e}\t{f}" for n, s, e, f in entries]
+        clips_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return clips_file
+
+    def _labels(self, dlg):
+        labels = dlg.labels
+        return [labels[i].text for i in range(1, len(labels) + 1)]
+
+    def _click(self, dlg, name):
+        dlg.buttons[name]()
+
+    def _slot_key(self, action, slot):
+        return action if slot == 1 else f"{action}#{slot}"
+
+    def _click_slot(self, dlg, action, slot):
+        self._click(dlg, self._slot_key(action, slot))
+
+    def test_descriptor_and_helper_texts(self):
+        g = self.lua.globals()
+        desc = g.descriptor()
+        self.assertEqual(desc.title, "FastClip")
+        self.assertEqual(desc.version, "1.5")
+        self.assertEqual(list(desc.capabilities.values()), ["menu"])
+        help_text = g.FastClip.HOTKEY_HELP
+        for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
+                     "Left/Right choose, C again loop", "F full", "A all", "M = replay loop", "V = stop / close"]:
+            self.assertIn(part, help_text)
+        for forbidden in ["Shift", "Ctrl", "Alt", "F11", "F12"]:
+            self.assertNotIn(forbidden, help_text)
+        self.assertNotIn("Shift", g.FastClip.INSTRUCTIONS)
+        self.assertIn("Press C to open your saved clips", g.FastClip.INSTRUCTIONS)
+        self.assertIn("press C again to loop the chosen clip", g.FastClip.INSTRUCTIONS)
+        self.assertIn("A plays all saved clips full", g.FastClip.INSTRUCTIONS)
+        self.assertIn("press N to jump to the next saved clip", g.FastClip.INSTRUCTIONS)
+        self.assertEqual(g.FastClip.fmt_time(65), "01:05")
+        self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
+        self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
+        self.assertEqual(g.FastClip.utf8_truncate("abcdefghij", 4), "abcd...")
+        parsed = g.FastClip.parse_kv("a=1\nb=x=y\n\n")
+        self.assertEqual(parsed.a, "1")
+        self.assertEqual(parsed.b, "x=y")
+
+    def test_parse_clips_and_write_request(self):
+        g = self.lua.globals()
+        text = "3\t30\t45\tC:\\Videos\\Clips\\a.mp4\n1\t10\t25\tC:\\Videos\\Clips\\b.mp4\nbad line\n2\t50\t40\tC:\\bad.mp4\n"
+        clips = g.FastClip.parse_clips(text, 6)
+        self.assertEqual(clips[1].number, 3)
+        self.assertEqual(clips[1].start, 30)
+        self.assertEqual(clips[1].end, 45)
+        self.assertEqual(clips[2].number, 1)
+        self.assertIsNone(clips[3])
+        limited = g.FastClip.parse_clips(text, 1)
+        self.assertEqual(limited[1].number, 3)
+        self.assertIsNone(limited[2])
+
+        clips_file = self._write_clips([(1, 10, 25, r"C:\Clips\b.mp4"), (2, 25, 40, r"C:\Clips\c.mp4")])
+        read_back = g.FastClip.read_clips(str(clips_file), 6)
+        self.assertEqual(read_back[1].number, 2)
+        self.assertEqual(read_back[2].number, 1)
+        self.assertIsNone(g.FastClip.read_clips(str(self.data / "missing.tsv"), 6)[1])
+
+        self.assertTrue(g.FastClip.write_request(str(self.data), "loop", 2))
+        request = (self.data / "request.ini").read_text(encoding="utf-8")
+        self.assertIn("action=loop", request)
+        self.assertIn("number=2", request)
+        first_nonce = [l for l in request.splitlines() if l.startswith("nonce=")][0]
+        self.assertTrue(g.FastClip.write_request(str(self.data), "jump", 1))
+        request = (self.data / "request.ini").read_text(encoding="utf-8")
+        self.assertIn("action=jump", request)
+        self.assertIn("number=1", request)
+        second_nonce = [l for l in request.splitlines() if l.startswith("nonce=")][0]
+        self.assertNotEqual(first_nonce, second_nonce)
+        self.assertFalse(g.FastClip.write_request(str(self.data), "delete", 1))
+        self.assertFalse(g.FastClip.write_request(str(self.data), "loop", 0))
+
+    def test_active_start_panel_and_controls(self):
+        now = int(time.time())
+        clips_file = self._write_clips([
+            (1, 10, 25, r"C:\Videos\Clips\My Movie - clip 1.mp4"),
+            (2, 25, 40, r"C:\Videos\Clips\My Movie - clip 2.mp4"),
+        ])
+        self._write_state(
+            status="running", updated=now, video=r"C:\Videos\My Movie.mp4",
+            phase="start", a="10", a_text="00:10", last_start="", last_end="",
+            last_saved="0", preview="0", last_action="Mark start A = 00:10",
+            message="Ready for end", output_dir=r"C:\Videos\Clips", clips_file=str(clips_file),
+        )
+        g = self.lua.globals()
+        g.activate()
+        dlg = g.test_dialogs[1]
+        labels = self._labels(dlg)
+        joined = "\n".join(labels)
+        self.assertTrue(dlg.shown)
+        self.assertIn("Helper: ACTIVE - keyboard clipping is ready", joined)
+        self.assertIn("Video: My Movie.mp4", joined)
+        self.assertIn("Start marked: 00:10  (press B again at the clip end to loop it)", joined)
+        self.assertIn("Start is set - play to the clip end and press B again", joined)
+        self.assertIn(r"Clips folder: C:\Videos\Clips", joined)
+        self.assertIn(g.FastClip.HOTKEY_HELP, labels)
+        self.assertIn(g.FastClip.INSTRUCTIONS, joined)
+        self.assertIn("#2   00:25 - 00:40", joined)
+        self.assertIn("#1   00:10 - 00:25", joined)
+        self.assertIn("Saved clips for this video (newest first)", joined)
+        # Helper was already active, so activate must not launch a second copy.
+        self.assertEqual(len(g.test_commands), 0)
+        for name in ["Start Keyboard Clipping", "Refresh Status", "Open Clips Folder", "Stop Helper", "Close"]:
+            self.assertIn(name, dlg.buttons)
+        for slot in range(1, 7):
+            self.assertIn(self._slot_key("Loop", slot), dlg.buttons)
+            self.assertIn(self._slot_key("Jump", slot), dlg.buttons)
+
+        # Clicking Start while active only refreshes.
+        self._click(dlg, "Start Keyboard Clipping")
+        self.assertEqual(len(g.test_commands), 0)
+        self.assertIn("Helper is already active.", self._labels(dlg))
+
+        # Open the clips folder in Explorer.
+        self._click(dlg, "Open Clips Folder")
+        self.assertEqual(len(g.test_commands), 1)
+        self.assertEqual(g.test_commands[1], 'start "" "C:\\Videos\\Clips"')
+
+        # Stop Helper writes stop.flag.
+        self._click(dlg, "Stop Helper")
+        self.assertTrue((self.data / "stop.flag").is_file())
+        self.assertIn("Stopping helper", "\n".join(self._labels(dlg)))
+
+        # Refresh finds a stopped helper and shows its message.
+        self._write_state(status="stopped", updated=int(time.time()), message="Stopped from the VLC panel")
+        self._click(dlg, "Refresh Status")
+        joined = "\n".join(self._labels(dlg))
+        self.assertIn("Helper: stopped", joined)
+        self.assertIn("Stopped from the VLC panel", joined)
+        self.assertIn("Status refreshed.", joined)
+        self.assertIn("No saved clips for this video yet", joined)
+
+        # Close deletes the dialog and deactivates the extension.
+        self._click(dlg, "Close")
+        self.assertTrue(dlg.deleted)
+        self.assertEqual(g.test_deactivated, 1)
+
+    def test_saved_clip_buttons_write_requests(self):
+        now = int(time.time())
+        clips_file = self._write_clips([
+            (1, 10, 25, r"C:\Videos\Clips\a.mp4"),
+            (2, 25, 40, r"C:\Videos\Clips\b.mp4"),
+        ])
+        self._write_state(
+            status="running", updated=now, video=r"C:\Videos\My Movie.mp4",
+            phase="looping", last_start="25", last_end="40", last_saved="1", last_clip="2",
+            preview="1", message="preview loop", last_action="Marked clip 00:25 - 00:40 (not saved)",
+            output_dir=r"C:\Videos\Clips", clips_file=str(clips_file),
+        )
+        g = self.lua.globals()
+        g.activate()
+        dlg = g.test_dialogs[1]
+        joined = "\n".join(self._labels(dlg))
+        self.assertIn("Looping clip #2  00:25 - 00:40  (saved)", joined)
+        self.assertIn("Loop is ON for saved clip #2", joined)
+
+        # Newest clip is in slot 1; clicking its Loop button writes a request.
+        self._click_slot(dlg, "Loop", 1)
+        request = (self.data / "request.ini").read_text(encoding="utf-8")
+        self.assertIn("action=loop", request)
+        self.assertIn("number=2", request)
+        self.assertIn("Replaying clip #2", "\n".join(self._labels(dlg)))
+
+        # Slot 2 is clip 1; clicking Jump asks the helper to seek to it.
+        self._click_slot(dlg, "Jump", 2)
+        request = (self.data / "request.ini").read_text(encoding="utf-8")
+        self.assertIn("action=jump", request)
+        self.assertIn("number=1", request)
+        self.assertIn("Jumping to clip #1 start (00:10)", "\n".join(self._labels(dlg)))
+
+        # Empty rows give a plain explanation and send nothing.
+        before = (self.data / "request.ini").read_text(encoding="utf-8")
+        self._click_slot(dlg, "Loop", 6)
+        self.assertIn("No clip in this row", "\n".join(self._labels(dlg)))
+        self.assertEqual((self.data / "request.ini").read_text(encoding="utf-8"), before)
+
+        # With the helper stopped, slot buttons refuse to write requests.
+        self._write_state(status="stopped", updated=int(time.time()), message="Stopped")
+        self._click_slot(dlg, "Jump", 1)
+        self.assertIn("Helper is not active", "\n".join(self._labels(dlg)))
+        self.assertEqual((self.data / "request.ini").read_text(encoding="utf-8"), before)
+
+    def test_describe_state_new_phases(self):
+        now = int(time.time())
+        g = self.lua.globals()
+        base = "status=running\nupdated=%d\nvideo=C:\\V\\film.mp4\nlast_action=x\n" % now
+
+        def describe(extra):
+            state = g.FastClip.parse_kv(base + extra)
+            info = g.FastClip.describe_state(state, now)
+            return info
+
+        info = describe("phase=start\na_text=00:10\nmessage=Ready for end\npreview=0\n")
+        self.assertEqual(info.point, "Start marked: 00:10  (press B again at the clip end to loop it)")
+        self.assertIn("press B again; the clip will loop automatically", info.activity)
+
+        info = describe("phase=looping\npreview=1\nlast_start=10\nlast_end=25\nlast_saved=0\nmessage=preview loop\n")
+        self.assertEqual(info.clip, "Looping  00:10 - 00:25  (not saved yet)")
+        self.assertIn("press N to save this clip, V to discard, or B to start a new clip", info.activity)
+
+        info = describe("phase=marked\npreview=0\nlast_start=10\nlast_end=25\nlast_saved=0\nmessage=Ready\n")
+        self.assertEqual(info.clip, "Marked loop  00:10 - 00:25  (not saved yet)")
+        self.assertIn("Clip is marked but not saved", info.activity)
+
+        info = describe("phase=looping\npreview=1\nlast_start=10\nlast_end=25\nlast_saved=0\nsaving=2\nlast_clip=\nmessage=saving\n")
+        self.assertEqual(info.clip, "Saving clip #2  00:10 - 00:25 ...")
+        self.assertIn("Saving clip #2 in the background", info.activity)
+
+        info = describe("phase=saved\npreview=0\nlast_start=10\nlast_end=25\nlast_saved=1\nlast_clip=1\nmessage=ok\n")
+        self.assertEqual(info.clip, "Last saved clip: #1  00:10 - 00:25")
+        self.assertIn("Clip #1 is saved", info.activity)
+
+        info = describe("phase=start\na_text=00:10\nmessage=Wait until the time advances, then press B again\npreview=0\n")
+        self.assertTrue(info.activity.startswith("! Wait until the time advances"))
+
+        info = describe("phase=picking\npicker=1\npicker_clip=2\nmessage=picking\npreview=0\n")
+        self.assertIn("Picker: clip #2", info.clip)
+        self.assertIn("Clip picker is open in VLC", info.activity)
+        self.assertIn("press C again to loop the clip, F plays it full once, A plays all clips full", info.activity)
+
+        info = describe("phase=playing_full\nplay_mode=full\nplay_clip=2\nlast_start=10\nlast_end=25\nlast_saved=1\nlast_clip=2\nmessage=playing full\npreview=0\n")
+        self.assertEqual(info.clip, "Playing clip #2 FULL  00:10 - 00:25")
+        self.assertIn("Playing clip #2 full once in VLC", info.activity)
+
+        info = describe("phase=playing_all\nplay_mode=all\nplay_clip=2\nplay_pos=2\nplay_total=3\nlast_start=10\nlast_end=25\nlast_saved=1\nlast_clip=2\nmessage=playing all\npreview=0\n")
+        self.assertEqual(info.clip, "Playing all clips 2/3  |  clip #2  00:10 - 00:25")
+        self.assertIn("Playing all saved clips full (clip 2 of 3)", info.activity)
+
+    def test_auto_launch_and_restart_after_stop(self):
+        now = int(time.time())
+        self._write_state(status="stopped", updated=now, message="Stopped from the VLC panel")
+        g = self.lua.globals()
+        g.activate()
+        dlg = g.test_dialogs[1]
+        labels = self._labels(dlg)
+        self.assertIn("Helper: stopped", "\n".join(labels))
+        # Inactive helper auto-starts when the panel opens.
+        self.assertEqual(len(g.test_commands), 1)
+        cmd = g.test_commands[1]
+        self.assertTrue(cmd.startswith('start "" /B "'))
+        self.assertIn(str(self.pythonw), cmd)
+        self.assertIn(str(self.worker), cmd)
+        self.assertIn(f'--data-dir "{self.data}"', cmd)
+        self.assertIn("Keyboard helper is starting...", labels)
+
+        # Clicking Start when the state is not active launches again.
+        self._click(dlg, "Start Keyboard Clipping")
+        self.assertEqual(len(g.test_commands), 2)
+        self.assertIn("Keyboard helper is starting...", self._labels(dlg))
+
+        # Once running, Start skips launching.
+        self._write_state(status="running", updated=int(time.time()), message="Ready")
+        self._click(dlg, "Start Keyboard Clipping")
+        self.assertEqual(len(g.test_commands), 2)
+        self.assertIn("Helper is already active.", self._labels(dlg))
+
+        # Opening the panel again replaces the old dialog cleanly.
+        g.activate()
+        self.assertTrue(dlg.deleted)
+        self.assertEqual(len(g.test_dialogs), 2)
+        self.assertFalse(g.test_dialogs[2].deleted)
+
+    def test_error_and_stale_states_are_explained(self):
+        now = int(time.time())
+        self._write_state(status="error", updated=now,
+                          message="VLC remote control is not reachable on 127.0.0.1:42121. Restart VLC.")
+        g = self.lua.globals()
+        g.activate()
+        labels = "\n".join(self._labels(g.test_dialogs[1]))
+        self.assertIn("Helper: NOT CONNECTED", labels)
+        self.assertIn("VLC remote control is not reachable", labels)
+        self.assertIn("Helper: NOT CONNECTED", labels)
+
+        # Stale heartbeat means the helper is not responding.
+        self._write_state(status="running", updated=now - 60, message="Ready")
+        self.assertFalse(g.FastClip.is_helper_active(g.FastClip.read_state(str(self.data)), now))
+        info = g.FastClip.describe_state(g.FastClip.read_state(str(self.data)), now)
+        self.assertFalse(info.active)
+        self.assertTrue(info.error)
+        self.assertEqual(info.helper, "Helper: not responding")
+
+    def test_panel_writes_video_hint_from_current_input(self):
+        g = self.lua.globals()
+        g.test_uri = "file:///C:/Videos/My%20Movie.mp4"
+        self._write_state(status="stopped", updated=int(time.time()), message="Stopped")
+        g.activate()
+        hint = (self.data / "video_hint.ini").read_text(encoding="utf-8")
+        self.assertIn("uri=file:///C:/Videos/My%20Movie.mp4", hint)
+        self.assertIn("updated=", hint)
+        # Refresh updates the hint when another video is playing.
+        g.test_uri = "file:///D:/Other/Film.mkv"
+        self._click(g.test_dialogs[1], "Refresh Status")
+        hint = (self.data / "video_hint.ini").read_text(encoding="utf-8")
+        self.assertIn("uri=file:///D:/Other/Film.mkv", hint)
+        # No input still opens the panel and writes an empty hint.
+        g.test_uri = None
+        g.activate()
+        hint = (self.data / "video_hint.ini").read_text(encoding="utf-8")
+        self.assertTrue(hint.startswith("uri=\n"))
+        self.assertIn("updated=", hint)
+
+    def test_missing_install_is_plain_message(self):
+        self.worker.unlink()
+        g = self.lua.globals()
+        g.activate()
+        dlg = g.test_dialogs[1]
+        joined = "\n".join(self._labels(dlg))
+        self.assertIn("missing", joined.lower())
+        self.assertEqual(len(g.test_commands), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Persistent HUD bar state machine (no Tk needed)
+# ---------------------------------------------------------------------------
+
+class HudStateTests(unittest.TestCase):
+    def _stub(self, rect=(0, 0, 1000, 600)):
+        hud = fw.Hud.__new__(fw.Hud)
+        hud.enabled = True
+        hud._pinned_text = ""
+        hud._pinned_color = "#4ade80"
+        hud._toast_until = None
+        hud._showing = False
+        hud._rendered_text = ""
+        hud._rendered_color = ""
+        hud._rendered_rect = None
+        hud._cached_rect = None
+        hud._last_rect_check = 0.0
+        hud._rect = rect
+        hud.paints = []
+        hud.withdrawn = 0
+
+        def paint(text, color, r):
+            hud.paints.append((text, color, r))
+            hud._showing = True
+            hud._rendered_text = text
+            hud._rendered_color = color
+            hud._rendered_rect = r
+
+        def withdraw():
+            hud.withdrawn += 1
+            hud._showing = False
+            hud._rendered_text = ""
+            hud._rendered_color = ""
+            hud._rendered_rect = None
+
+        hud._paint = paint
+        hud._withdraw = withdraw
+        hud._target_rect = lambda: hud._rect
+        hud._root = mock.Mock()
+        return hud
+
+    def test_split_hud_text_marks_status_and_hints(self):
+        self.assertEqual(
+            fw.split_hud_text("Loop clip 1 SAVED  |  00:10 - 00:25  |  V stop  |  B new"),
+            ("Loop clip 1 SAVED", "  |  00:10 - 00:25  |  V stop  |  B new"),
+        )
+        self.assertEqual(fw.split_hud_text("! No saved clips"), ("! No saved clips", ""))
+
+    def test_bar_stays_visible_and_returns_after_toast(self):
+        hud = self._stub()
+        hud.set_bar("Ready  |  B start / end = loop  |  C clips (1)", "#4ade80")
+        self.assertEqual(hud.paints, [])  # set_bar only stores; tick paints
+        with mock.patch.object(fw.time, "monotonic", return_value=1000.0):
+            hud.tick()
+        self.assertEqual(len(hud.paints), 1)
+        self.assertTrue(hud._showing)
+        self.assertIn("Ready", hud.paints[-1][0])
+        # Same bar and same window rect -> no repaint, stays on screen.
+        with mock.patch.object(fw.time, "monotonic", return_value=1000.5):
+            hud.tick()
+        self.assertEqual(len(hud.paints), 1)
+
+        # A short toast takes over, then the pinned bar returns by itself.
+        with mock.patch.object(fw.time, "monotonic", return_value=1001.0):
+            hud.show("Saved clip 1", color="#4ade80", duration=2.0)
+        self.assertEqual(hud.paints[-1][0], "Saved clip 1")
+        with mock.patch.object(fw.time, "monotonic", return_value=1002.0):
+            hud.tick()
+        self.assertEqual(hud.paints[-1][0], "Saved clip 1")
+        with mock.patch.object(fw.time, "monotonic", return_value=1003.5):
+            hud.tick()
+        self.assertEqual(len(hud.paints), 3)
+        self.assertEqual(hud.paints[-1][0], "Ready  |  B start / end = loop  |  C clips (1)")
+        self.assertEqual(hud.withdrawn, 0)
+
+    def test_bar_hides_when_vlc_loses_focus_and_returns_automatically(self):
+        hud = self._stub()
+        hud.set_bar("Ready  |  B start / end = loop  |  C clips", "#4ade80")
+        with mock.patch.object(fw.time, "monotonic", return_value=2000.0):
+            hud.tick()
+        self.assertTrue(hud._showing)
+        hud._rect = None  # another application is in front
+        with mock.patch.object(fw.time, "monotonic", return_value=2001.0):
+            hud.tick()
+        self.assertFalse(hud._showing)
+        self.assertEqual(hud.withdrawn, 1)
+        with mock.patch.object(fw.time, "monotonic", return_value=2002.0):
+            hud.tick()
+        self.assertEqual(hud.withdrawn, 1)
+        self.assertEqual(len(hud.paints), 1)
+        # Coming back to VLC brings the bar back without pressing anything.
+        hud._rect = (0, 0, 1000, 600)
+        with mock.patch.object(fw.time, "monotonic", return_value=2003.0):
+            hud.tick()
+        self.assertTrue(hud._showing)
+        self.assertEqual(len(hud.paints), 2)
+        self.assertEqual(hud.paints[-1][0], hud._pinned_text)
+
+    def test_sticky_show_pins_and_empty_bar_hides(self):
+        hud = self._stub()
+        hud.show("Loop 00:10 - 00:25  |  N save  |  V cancel  |  B new start",
+                 "#c084fc", sticky=True)
+        self.assertTrue(hud._showing)
+        self.assertEqual(hud._pinned_text,
+                         "Loop 00:10 - 00:25  |  N save  |  V cancel  |  B new start")
+        self.assertIsNone(hud._toast_until)
+        self.assertTrue(hud.is_sticky())
+        # Empty pinned text hides the bar on the next tick.
+        hud.set_bar("", "#4ade80")
+        with mock.patch.object(fw.time, "monotonic", return_value=3000.0):
+            hud.tick()
+        self.assertFalse(hud._showing)
+        self.assertEqual(hud.withdrawn, 1)
+
+    def test_sticky_show_without_vlc_in_front_waits_for_focus(self):
+        hud = self._stub(rect=None)
+        hud.show("Loop 00:10 - 00:25  |  N save  |  V cancel  |  B new start",
+                 "#c084fc", sticky=True)
+        self.assertFalse(hud._showing)
+        self.assertEqual(hud.paints, [])
+        hud._rect = (0, 0, 1000, 600)
+        with mock.patch.object(fw.time, "monotonic", return_value=time.monotonic() + 5.0):
+            hud.tick()
+        self.assertTrue(hud._showing)
+        self.assertEqual(hud.paints[-1][0], hud._pinned_text)
