@@ -15,7 +15,7 @@ mouse only (click B to mark, B again to loop, N to save, C for clips, etc.).
 | **B** | First press marks the **start** at the current time. Press **B** again at the end to mark the range and **start looping A-B in VLC**. The clip is **not saved** yet. |
 | **N** | Save the marked or looping clip as the next numbered file: clip 1, clip 2, clip 3... The loop keeps playing and the on-screen bar turns green. **While a saved clip is looping or playing full/all, N = next saved clip** (jumps at once and wraps around). While the picker is open, N moves the selection to the next clip. |
 | **M** | Replay the last marked or saved clip on loop. Press **M** again to stop looping. |
-| **L** | **Only while normal playback is inside a saved clip**: the bar shows `Clip #3 here ... | L loop`; press **L** (or click **L loop** on the bar) to start looping that clip at once. Outside saved clips **L** keeps its normal VLC meaning. |
+| **L** | **Only while normal playback is inside a saved clip**: the bar shows `Clip #3 here ... | B start / end | L loop`; press **L** (or click **L loop** on the bar) to start looping that clip at once, or press **B** (or click **B start / end**) to mark a new clip inside it. Outside saved clips **L** keeps its normal VLC meaning. |
 | **C** | Open the saved-clip picker on the last/newest saved clip. Press **C** again to **loop the highlighted clip right away** - no Enter needed. |
 | **Left / Right** | While the picker is open: choose the previous / next saved clip (wraps around). |
 | **F** | While the picker is open: play the highlighted clip **fully once**, then normal playback continues. |
@@ -34,8 +34,9 @@ automatically.
 - **Automatic clip detection while playing.** While a video plays normally,
   FastClip checks the playback time about 7 times a second. The moment playback
   enters one of the video's saved clips, the bar changes to
-  `Clip #3 here  00:42 - 00:58  |  L loop  |  C clips (3)`. Press **L** or click
-  **L loop** to loop that clip. When playback leaves the clip, the bar resets
+  `Clip #3 here  00:42 - 00:58  |  B start / end  |  L loop  |  C clips (3)`.
+  Press **L** or click **L loop** to loop that clip; press **B** or click
+  **B start / end** to mark a new clip while inside the detected one. When playback leaves the clip, the bar resets
   to its normal state by itself; entering another saved clip shows that clip
   number instead.
 
@@ -111,7 +112,7 @@ return. The left side shows the current state in colour; the right side shows
 **only the keys that work right now**, each as a clickable chip, for example:
 
 - `Ready  |  B start / end = loop  |  C clips (2)`
-- `Clip #2 here  00:42 - 00:58  |  L loop  |  C clips (3)` (playback is inside saved clip 2)
+- `Clip #2 here  00:42 - 00:58  |  B start / end  |  L loop  |  C clips (3)` (playback is inside saved clip 2)
 - `Start A 00:42  |  B again = end + loop  |  V cancel`
 - `Loop 00:42 - 00:58  |  N save  |  V cancel  |  B new start`
 - `Saving clip 3  |  loop 00:42 - 00:58  |  V stop`

@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "FastClip"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 DEFAULT_PORT = 42121
 RC_HOST = "127.0.0.1"
 
@@ -1600,7 +1600,7 @@ class FastClipWorker:
             count = len(self.clips)
             word = "clip" if count == 1 else "clips"
             return (f"Clip #{entry.number} here  {fmt_time(entry.start)} - {fmt_time(entry.end)}  |  "
-                    f"L loop  |  C {word} ({count})", "#fbbf24")
+                    f"B start / end  |  L loop  |  C {word} ({count})", "#fbbf24")
         if self.last_range:
             start, end = self.last_range
             job = self._range_saving(self.last_range)
@@ -2039,6 +2039,8 @@ class FastClipWorker:
                 self.stop_preview(quiet=True)
             if self.last_range and not self.last_saved:
                 self._discard_unsaved()
+            if self.detected_clip is not None:
+                self._set_detected_clip(None)
             self.a = now
             if resumed:
                 self.last_action = f"Mark start A = {fmt_time(now)} (was paused - resumed playback)"

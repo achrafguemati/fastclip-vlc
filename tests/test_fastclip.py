@@ -1771,7 +1771,7 @@ class WorkerTests(unittest.TestCase):
         worker.tick()
         self.assertEqual(worker.detected_clip.number, 2)
         self.assertEqual(hud.last_bar["text"],
-                         "Clip #2 here  00:30 - 00:40  |  L loop  |  C clips (2)")
+                         "Clip #2 here  00:30 - 00:40  |  B start / end  |  L loop  |  C clips (2)")
         self.assertEqual(hud.last_bar["color"], "#fbbf24")
         self.assertEqual(worker.snapshot()["detected_clip"], 2)
         self.assertEqual(worker.snapshot()["detected_start"], 30)
@@ -1799,7 +1799,7 @@ class WorkerTests(unittest.TestCase):
         worker._last_detect_poll = 0.0
         worker.tick()
         self.assertEqual(worker.detected_clip.number, 1)
-        self.assertIn("Clip #1 here  00:10 - 00:25  |  L loop", hud.last_bar["text"])
+        self.assertIn("Clip #1 here  00:10 - 00:25  |  B start / end  |  L loop", hud.last_bar["text"])
 
     def test_l_hotkey_loops_the_detected_clip_immediately(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1834,6 +1834,47 @@ class WorkerTests(unittest.TestCase):
         worker.tick()
         self.assertIsNone(worker.detected_clip)
         self.assertIn("Loop clip 2 SAVED", hud.last_bar["text"])
+
+    def test_b_inside_detected_clip_creates_a_new_clip(self):
+        tmp = Path(tempfile.mkdtemp())
+        video = tmp / "video.mp4"
+        clips = [
+            fw.ClipEntry(1, 10, 25, r"C:\Clips\video - clip 1.mp4"),
+            fw.ClipEntry(2, 30, 60, r"C:\Clips\video - clip 2.mp4"),
+        ]
+        worker, rc, hud, data = self._loaded_worker(tmp, video, clips)
+        rc.now = 35
+        worker._last_detect_poll = 0.0
+        worker.tick()
+        self.assertEqual(worker.detected_clip.number, 2)
+        self.assertEqual(hud.last_bar["text"],
+                         "Clip #2 here  00:30 - 01:00  |  B start / end  |  L loop  |  C clips (2)")
+
+        # B (or clicking B start / end) starts a new mark inside clip 2.
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_A))
+        self.assertEqual(worker.a, 35)
+        self.assertIsNone(worker.detected_clip)
+        worker.tick()
+        self.assertIn("Start A 00:35", hud.last_bar["text"])
+        rc.now = 42
+        self.assertTrue(worker.dispatch_hotkey(fw.HOTKEY_A))
+        self.assertEqual(worker.last_range, (35, 42))
+        self.assertTrue(worker.preview_active)
+        self.assertEqual(rc.seeks[-1], 35)
+        # Existing clips are untouched; the new clip saves as clip 3.
+        self.assertEqual([(c.number, c.start, c.end) for c in worker.clips],
+                         [(1, 10, 25), (2, 30, 60)])
+        # The existing clip files live in Clips/, so the next number is 3.
+        (tmp / "Clips").mkdir(exist_ok=True)
+        (tmp / "Clips" / "video - clip 1.mp4").write_bytes(b"1")
+        (tmp / "Clips" / "video - clip 2.mp4").write_bytes(b"2")
+        self._save(worker)
+        self.assertEqual(worker.jobs[0].number, 3)
+        worker.tick()
+        self.assertEqual([(c.number, c.start, c.end) for c in worker.clips],
+                         [(1, 10, 25), (2, 30, 60), (3, 35, 42)])
+        self.assertTrue(worker.last_saved)
+        self.assertEqual(worker.last_clip_number, 3)
 
     def test_clip_detection_is_off_while_marking_or_picking(self):
         tmp = Path(tempfile.mkdtemp())
@@ -2014,7 +2055,7 @@ class LuaPanelTests(unittest.TestCase):
         g = self.lua.globals()
         desc = g.descriptor()
         self.assertEqual(desc.title, "FastClip")
-        self.assertEqual(desc.version, "2.1")
+        self.assertEqual(desc.version, "2.2")
         self.assertEqual(list(desc.capabilities.values()), ["menu"])
         help_text = g.FastClip.HOTKEY_HELP
         for part in ["B = start", "B again = end + loop", "N = save clip", "C = clips",
@@ -2031,6 +2072,7 @@ class LuaPanelTests(unittest.TestCase):
         self.assertIn("Every key on the bar is also clickable", g.FastClip.INSTRUCTIONS)
         self.assertIn("the bar shows that clip number with L loop", g.FastClip.INSTRUCTIONS)
         self.assertIn("L = loop clip under playback", help_text)
+        self.assertIn("B start / end", g.FastClip.INSTRUCTIONS)
         self.assertEqual(g.FastClip.fmt_time(65), "01:05")
         self.assertEqual(g.FastClip.fmt_time(3661), "01:01:01")
         self.assertEqual(g.FastClip.basename(r"C:\A B\video.mp4"), "video.mp4")
@@ -2409,10 +2451,11 @@ class HudStateTests(unittest.TestCase):
         self.assertEqual(fw.hud_segments("! No saved clips"), ("! No saved clips", []))
         # Detected-clip bar: L loop is a clickable chip too.
         status, items = fw.hud_segments(
-            "Clip #2 here  00:30 - 00:40  |  L loop  |  C clips (2)")
+            "Clip #2 here  00:30 - 00:40  |  B start / end  |  L loop  |  C clips (2)")
         self.assertEqual(status, "Clip #2 here  00:30 - 00:40")
         self.assertEqual([(t, i) for t, i in items if i is not None],
-                         [("L", fw.HOTKEY_LOOP_DETECTED), ("C", fw.HOTKEY_PICKER)])
+                         [("B", fw.HOTKEY_A), ("L", fw.HOTKEY_LOOP_DETECTED),
+                          ("C", fw.HOTKEY_PICKER)])
 
     def test_clicking_bar_chips_triggers_actions_with_the_mouse(self):
         hud = fw.Hud(enabled=True)
